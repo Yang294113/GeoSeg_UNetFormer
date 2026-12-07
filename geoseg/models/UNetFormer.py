@@ -346,7 +346,26 @@ class DGCA(nn.Module):
             )
 
         # ==========================================
-        # 5. 输出投影与后处理
+        # 5. Cross-Shaped Window Interaction
+        # 参考原始 UNetFormer
+        # ==========================================
+
+        # 沿高度方向进行平均池化
+        self.attn_x = nn.AvgPool2d(
+            kernel_size=(window_size, 1),
+            stride=1,
+            padding=(window_size // 2 - 1, 0)
+        )
+
+        # 沿宽度方向进行平均池化
+        self.attn_y = nn.AvgPool2d(
+            kernel_size=(1, window_size),
+            stride=1,
+            padding=(0, window_size // 2 - 1)
+        )
+
+        # ==========================================
+        # 6. 输出投影与后处理
         # ==========================================
 
         self.proj = nn.Conv2d(
@@ -354,7 +373,6 @@ class DGCA(nn.Module):
             kernel_size=1, bias=False
         )
 
-        # 沿用原始 WF 的后处理卷积
         self.post_conv = ConvBNReLU(
             decode_channels, decode_channels,
             kernel_size=3
@@ -517,7 +535,7 @@ class DGCA(nn.Module):
             Fa = Fa * G.to(Fa.dtype)
 
         # ==========================================
-        # Step 6. 窗口恢复与残差融合
+        # Step 6. 窗口恢复
         # ==========================================
 
         out = rearrange(
@@ -534,13 +552,35 @@ class DGCA(nn.Module):
         # 去除 Padding
         out = out[:, :, :H, :W].contiguous()
 
-        # 输出投影
+        # ==========================================
+        # Step 7. Cross-Shaped Window Interaction
+        # 十字形窗口间信息交互
+        # 参考原始 UNetFormer
+        # ==========================================
+
+        # 沿高度方向进行信息交互
+        out_x = self.attn_x(
+            F.pad(out, pad=(0, 0, 0, 1), mode='reflect')
+        )
+
+        # 沿宽度方向进行信息交互
+        out_y = self.attn_y(
+            F.pad(out, pad=(0, 1, 0, 0), mode='reflect')
+        )
+
+        # 融合两个方向的上下文信息
+        out = out_x + out_y
+
+        # ==========================================
+        # Step 8. 输出投影与残差融合
+        # ==========================================
+
         out = self.proj(out)
 
         # Decoder 主残差连接
         out = D + out
 
-        # 后处理与局部跨窗口交互
+        # 后处理
         out = self.post_conv(out)
 
         return out
@@ -556,7 +596,7 @@ class FeatureRefinementHead(nn.Module):
             decode_channels,
             num_heads=4,
             window_size=window_size,
-            learnable_scale=True,
+            learnable_scale=False,
             scale_init=4.0,
             gate_mode='joint'
         )
@@ -623,7 +663,7 @@ class Decoder(nn.Module):
             decode_channels,
             num_heads=4,
             window_size=window_size,
-            learnable_scale=True,
+            learnable_scale=False,
             scale_init=4.0,
             gate_mode='joint'
         )
@@ -634,7 +674,7 @@ class Decoder(nn.Module):
             decode_channels,
             num_heads=4,
             window_size=window_size,
-            learnable_scale=True,
+            learnable_scale=False,
             scale_init=4.0,
             gate_mode='joint'
         )
