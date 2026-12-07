@@ -1118,43 +1118,43 @@ class WF(nn.Module):
         return x
 
 
-class FeatureRefinementHead(nn.Module):
-    def __init__(self, in_channels=64, decode_channels=64):
-        super().__init__()
-        self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
-
-        self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
-        self.eps = 1e-8
-        self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
-        #注意这里不是普通卷积，这里设置了groups = decode_channels，groups是通道分组的意思，加入groups=G，则输入通道被平均分成 G 组，输出通道也被平均分成 G 组，每组完全隔绝，互不通信
-        #猜想：如果将这里的groups设置为别的值，也就是不是单纯的深度卷积，是否具有创新意义？
-        self.pa = nn.Sequential(nn.Conv2d(decode_channels, decode_channels, kernel_size=3, padding=1, groups=decode_channels),
-                                nn.Sigmoid())
-        self.ca = nn.Sequential(nn.AdaptiveAvgPool2d(1),#全局平均池化
-                                Conv(decode_channels, decode_channels//16, kernel_size=1),
-                                nn.ReLU6(),
-                                Conv(decode_channels//16, decode_channels, kernel_size=1),
-                                nn.Sigmoid())
-
-        self.shortcut = ConvBN(decode_channels, decode_channels, kernel_size=1)
-        #轻量卷积，也就是深度卷积+1*1conv
-        self.proj = SeparableConvBN(decode_channels, decode_channels, kernel_size=3)
-        self.act = nn.ReLU6()
-
-    def forward(self, x, res):
-        x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
-        weights = nn.ReLU()(self.weights)
-        fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-        x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
-        x = self.post_conv(x)
-        shortcut = self.shortcut(x)
-        pa = self.pa(x) * x
-        ca = self.ca(x) * x
-        x = pa + ca
-        x = self.proj(x) + shortcut
-        x = self.act(x)
-
-        return x
+# class FeatureRefinementHead(nn.Module):
+#     def __init__(self, in_channels=64, decode_channels=64):
+#         super().__init__()
+#         self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
+#
+#         self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
+#         self.eps = 1e-8
+#         self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
+#         #注意这里不是普通卷积，这里设置了groups = decode_channels，groups是通道分组的意思，加入groups=G，则输入通道被平均分成 G 组，输出通道也被平均分成 G 组，每组完全隔绝，互不通信
+#         #猜想：如果将这里的groups设置为别的值，也就是不是单纯的深度卷积，是否具有创新意义？
+#         self.pa = nn.Sequential(nn.Conv2d(decode_channels, decode_channels, kernel_size=3, padding=1, groups=decode_channels),
+#                                 nn.Sigmoid())
+#         self.ca = nn.Sequential(nn.AdaptiveAvgPool2d(1),#全局平均池化
+#                                 Conv(decode_channels, decode_channels//16, kernel_size=1),
+#                                 nn.ReLU6(),
+#                                 Conv(decode_channels//16, decode_channels, kernel_size=1),
+#                                 nn.Sigmoid())
+#
+#         self.shortcut = ConvBN(decode_channels, decode_channels, kernel_size=1)
+#         #轻量卷积，也就是深度卷积+1*1conv
+#         self.proj = SeparableConvBN(decode_channels, decode_channels, kernel_size=3)
+#         self.act = nn.ReLU6()
+#
+#     def forward(self, x, res):
+#         x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
+#         weights = nn.ReLU()(self.weights)
+#         fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
+#         x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
+#         x = self.post_conv(x)
+#         shortcut = self.shortcut(x)
+#         pa = self.pa(x) * x
+#         ca = self.ca(x) * x
+#         x = pa + ca
+#         x = self.proj(x) + shortcut
+#         x = self.act(x)
+#
+#         return x
 
 
 class AuxHead(nn.Module):
@@ -1201,7 +1201,8 @@ class Decoder(nn.Module):
             self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
             self.aux_head = AuxHead(decode_channels, num_classes)
 
-        self.p1 = FeatureRefinementHead(encoder_channels[-4], decode_channels)
+        self.p1 = WF(encoder_channels[-4], decode_channels)
+        self.b1 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
 
         self.segmentation_head = nn.Sequential(ConvBNReLU(decode_channels, decode_channels),
                                                nn.Dropout2d(p=dropout, inplace=True),
@@ -1220,8 +1221,10 @@ class Decoder(nn.Module):
             x = self.p2(x, res2)
             x = self.b2(x)
             h2 = x
-            #送入特征精炼头，先特征加权融合，后精炼
+            # 先上采样并与res1进行加权融合
             x = self.p1(x, res1)
+            # 融合后的高分辨率特征送入GL_VSS进行Global-Local特征建模
+            x = self.b1(x)
             #结果送入分割头进行最终预测
             x = self.segmentation_head(x)
             #生成逐像素分类结果后上采样，恢复到原图尺寸
@@ -1241,6 +1244,7 @@ class Decoder(nn.Module):
             x = self.b2(x)
 
             x = self.p1(x, res1)
+            x = self.b1(x)
 
             x = self.segmentation_head(x)
             x = F.interpolate(x, size=(h, w), mode='bilinear', align_corners=False)
