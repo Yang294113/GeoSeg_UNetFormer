@@ -6,7 +6,7 @@ from einops import rearrange, repeat
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 import timm
 import os
-
+import math
 
 class ConvBNReLU(nn.Sequential):
     def __init__(self, in_channels, out_channels, kernel_size=3, dilation=1, stride=1, norm_layer=nn.BatchNorm2d, bias=False):
@@ -251,18 +251,315 @@ class WF(nn.Module):
         #融合后重新提取特征
         x = self.post_conv(x)
         return x
+class DGCA(nn.Module):
+    def __init__(self,
+                 in_channels=128,
+                 decode_channels=64,
+                 num_heads=4,
+                 window_size=8,
+                 learnable_scale=False,
+                 scale_init=None,
+                 gate_mode='joint'):
+        super().__init__()
 
+        assert decode_channels % num_heads == 0
+        assert window_size > 0
+
+        if gate_mode not in ('none', 'query', 'match', 'joint'):
+            raise ValueError('Invalid gate_mode')
+
+        self.num_heads = num_heads
+        self.ws = window_size
+        self.gate_mode = gate_mode
+        self.learnable_scale = learnable_scale
+
+        # ==========================================
+        # 1. 特征通道对齐与归一化
+        # ==========================================
+
+        # Encoder 通道统一至 decode_channels
+        self.pre_conv = Conv(
+            in_channels, decode_channels, kernel_size=1
+        )
+
+        # Encoder 和 Decoder 分别进行 BN
+        self.norm_d = nn.BatchNorm2d(decode_channels)
+        self.norm_e = nn.BatchNorm2d(decode_channels)
+
+        # ==========================================
+        # 2. Q、K、V 投影
+        # ==========================================
+
+        # Decoder 生成 Query
+        self.q = nn.Conv2d(
+            decode_channels, decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        # Encoder 生成 Key 和 Value
+        self.kv = nn.Conv2d(
+            decode_channels, 2 * decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        # ==========================================
+        # 3. 注意力缩放系数
+        # ==========================================
+
+        if scale_init is None:
+            scale_init = 10.0 if learnable_scale else 4.0
+
+        if not (0 < scale_init <= 100):
+            raise ValueError('scale_init must be in (0, 100]')
+
+        if learnable_scale:
+            # 参考 Swin Transformer V2
+            self.logit_scale = nn.Parameter(
+                torch.full(
+                    (num_heads, 1, 1),
+                    math.log(scale_init)
+                )
+            )
+        else:
+            # 本轮实验固定为4
+            self.scale = float(scale_init)
+
+        # ==========================================
+        # 4. Matching-aware Gate
+        # ==========================================
+
+        # Decoder 生成逐位置、逐头门控分数
+        if gate_mode in ('query', 'joint'):
+            self.gate_conv = nn.Conv2d(
+                decode_channels, num_heads,
+                kernel_size=1, bias=True
+            )
+
+            # 初始门控 logit 为0
+            nn.init.zeros_(self.gate_conv.weight)
+            nn.init.zeros_(self.gate_conv.bias)
+
+        # 可学习的匹配调节系数 lambda
+        if gate_mode in ('match', 'joint'):
+            self.raw_lambda = nn.Parameter(
+                torch.tensor(math.log(math.expm1(1.0)))
+            )
+
+        # ==========================================
+        # 5. 输出投影与后处理
+        # ==========================================
+
+        self.proj = nn.Conv2d(
+            decode_channels, decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        # 沿用原始 WF 的后处理卷积
+        self.post_conv = ConvBNReLU(
+            decode_channels, decode_channels,
+            kernel_size=3
+        )
+
+    def _windows(self, x, heads):
+        """
+        窗口划分和多头维度调整
+
+        输入:
+            [B, C, Hp, Wp]
+
+        输出:
+            [B*nW, heads, ws*ws, head_dim]
+        """
+        return rearrange(
+            x,
+            'b (h d) (hh p) (ww q) -> '
+            '(b hh ww) h (p q) d',
+            h=heads,
+            p=self.ws,
+            q=self.ws
+        )
+
+    def forward(self, x, res):
+
+        B, _, H, W = res.shape
+
+        # ==========================================
+        # Step 1. 特征对齐
+        # ==========================================
+
+        # Decoder 空间尺寸与 Encoder 对齐
+        D = F.interpolate(
+            x, size=(H, W),
+            mode='bilinear',
+            align_corners=False
+        )
+
+        # Encoder 通道对齐
+        E = self.pre_conv(res)
+
+        # 分别归一化
+        Dn = self.norm_d(D)
+        En = self.norm_e(E)
+
+        # ==========================================
+        # Step 2. 生成 Q、K、V 和门控分数 g
+        # ==========================================
+
+        q = self.q(Dn)
+        k, v = self.kv(En).chunk(2, dim=1)
+
+        g = (
+            self.gate_conv(Dn)
+            if self.gate_mode in ('query', 'joint')
+            else None
+        )
+
+        # ==========================================
+        # Step 3. Padding 与窗口划分
+        # ==========================================
+
+        ph = (-H) % self.ws
+        pw = (-W) % self.ws
+
+        Hp, Wp = H + ph, W + pw
+
+        if ph or pw:
+            q = F.pad(q, (0, pw, 0, ph))
+            k = F.pad(k, (0, pw, 0, ph))
+            v = F.pad(v, (0, pw, 0, ph))
+
+            if g is not None:
+                g = F.pad(g, (0, pw, 0, ph))
+
+        q = self._windows(q, self.num_heads)
+        k = self._windows(k, self.num_heads)
+        v = self._windows(v, self.num_heads)
+
+        if g is not None:
+            # [B*nW, heads, N, 1]
+            g = self._windows(g, self.num_heads)
+
+        # ==========================================
+        # Step 4. 缩放余弦交叉注意力
+        # ==========================================
+
+        # Q、K 在每个头的特征维度进行 L2 归一化
+        q = F.normalize(q.float(), dim=-1, eps=1e-6)
+        k = F.normalize(k.float(), dim=-1, eps=1e-6)
+
+        # 未缩放的余弦相似度 S0
+        s0 = (q @ k.transpose(-2, -1)).float()
+
+        # 固定缩放或可学习缩放
+        if self.learnable_scale:
+            scale = self.logit_scale.clamp(
+                max=math.log(100.0)
+            ).exp()
+        else:
+            scale = self.scale
+
+        scores = s0 * scale
+
+        # Padding Mask，避免无效 Key 参与计算
+        if ph or pw:
+            valid = torch.ones(
+                (B, 1, H, W),
+                dtype=torch.bool,
+                device=x.device
+            )
+
+            valid = F.pad(
+                valid, (0, pw, 0, ph), value=False
+            )
+
+            valid = self._windows(valid, 1)
+            valid = valid.squeeze(-1).unsqueeze(-2)
+
+            scores = scores.masked_fill(
+                ~valid, float('-inf')
+            )
+
+        # 注意力权重矩阵 A
+        A = scores.softmax(dim=-1)
+
+        # 交叉注意力输出 Fa
+        Fa = A.to(v.dtype) @ v
+
+        # ==========================================
+        # Step 5. Matching-aware Gate
+        # 核心创新部分
+        # ==========================================
+
+        if self.gate_mode != 'none':
+
+            # Decoder-dependent gate logit
+            gate_logit = (
+                g.float() if g is not None else 0.0
+            )
+
+            if self.gate_mode in ('match', 'joint'):
+
+                # 注意力加权匹配分数 m
+                m = (A * s0).sum(
+                    dim=-1, keepdim=True
+                )
+
+                # 保证 lambda 为正数
+                lam = F.softplus(self.raw_lambda)
+
+                # 联合门控分数
+                gate_logit = gate_logit + lam * m
+
+            # Sigmoid 门控
+            G = torch.sigmoid(gate_logit)
+
+            # 选择性控制注意力输出
+            Fa = Fa * G.to(Fa.dtype)
+
+        # ==========================================
+        # Step 6. 窗口恢复与残差融合
+        # ==========================================
+
+        out = rearrange(
+            Fa,
+            '(b hh ww) h (p q) d -> '
+            'b (h d) (hh p) (ww q)',
+            b=B,
+            hh=Hp // self.ws,
+            ww=Wp // self.ws,
+            p=self.ws,
+            q=self.ws
+        )
+
+        # 去除 Padding
+        out = out[:, :, :H, :W].contiguous()
+
+        # 输出投影
+        out = self.proj(out)
+
+        # Decoder 主残差连接
+        out = D + out
+
+        # 后处理与局部跨窗口交互
+        out = self.post_conv(out)
+
+        return out
 
 class FeatureRefinementHead(nn.Module):
-    def __init__(self, in_channels=64, decode_channels=64):
+    def __init__(self,
+                 in_channels=64,
+                 decode_channels=64,
+                 window_size=8):
         super().__init__()
-        self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
-
-        self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
-        self.eps = 1e-8
-        self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
-        #注意这里不是普通卷积，这里设置了groups = decode_channels，groups是通道分组的意思，加入groups=G，则输入通道被平均分成 G 组，输出通道也被平均分成 G 组，每组完全隔绝，互不通信
-        #猜想：如果将这里的groups设置为别的值，也就是不是单纯的深度卷积，是否具有创新意义？
+        self.fusion = DGCA(
+            in_channels,
+            decode_channels,
+            num_heads=4,
+            window_size=window_size,
+            learnable_scale=False,
+            scale_init=4.0,
+            gate_mode='joint'
+        )
         self.pa = nn.Sequential(nn.Conv2d(decode_channels, decode_channels, kernel_size=3, padding=1, groups=decode_channels),
                                 nn.Sigmoid())
         self.ca = nn.Sequential(nn.AdaptiveAvgPool2d(1),#全局平均池化
@@ -277,11 +574,7 @@ class FeatureRefinementHead(nn.Module):
         self.act = nn.ReLU6()
 
     def forward(self, x, res):
-        x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
-        weights = nn.ReLU()(self.weights)
-        fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-        x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
-        x = self.post_conv(x)
+        x = self.fusion(x, res)
         shortcut = self.shortcut(x)
         pa = self.pa(x) * x
         ca = self.ca(x) * x
@@ -325,10 +618,26 @@ class Decoder(nn.Module):
         #b4,b3,b2都是自深向浅层attention，p3-p1都分别用作融合res3-res1
         self.b4 = Block(dim=decode_channels, num_heads=8, window_size=window_size)
         self.b3 = Block(dim=decode_channels, num_heads=8, window_size=window_size)
-        self.p3 = WF(encoder_channels[-2], decode_channels)
+        self.p3 = DGCA(
+            encoder_channels[-2],
+            decode_channels,
+            num_heads=4,
+            window_size=window_size,
+            learnable_scale=False,
+            scale_init=4.0,
+            gate_mode='joint'
+        )
 
         self.b2 = Block(dim=decode_channels, num_heads=8, window_size=window_size)
-        self.p2 = WF(encoder_channels[-3], decode_channels)
+        self.p2 = DGCA(
+            encoder_channels[-3],
+            decode_channels,
+            num_heads=4,
+            window_size=window_size,
+            learnable_scale=False,
+            scale_init=4.0,
+            gate_mode='joint'
+        )
         #训练时，初始化这些变量用于辅助头
         if self.training:
             #分别用于4倍上采样和2倍上采样
@@ -336,7 +645,11 @@ class Decoder(nn.Module):
             self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
             self.aux_head = AuxHead(decode_channels, num_classes)
 
-        self.p1 = FeatureRefinementHead(encoder_channels[-4], decode_channels)
+        self.p1 = FeatureRefinementHead(
+            encoder_channels[-4],
+            decode_channels,
+            window_size=window_size
+        )
 
         self.segmentation_head = nn.Sequential(ConvBNReLU(decode_channels, decode_channels),
                                                nn.Dropout2d(p=dropout, inplace=True),
