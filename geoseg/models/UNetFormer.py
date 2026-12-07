@@ -556,7 +556,7 @@ class FeatureRefinementHead(nn.Module):
             decode_channels,
             num_heads=4,
             window_size=window_size,
-            learnable_scale=False,
+            learnable_scale=True,
             scale_init=4.0,
             gate_mode='joint'
         )
@@ -623,7 +623,7 @@ class Decoder(nn.Module):
             decode_channels,
             num_heads=4,
             window_size=window_size,
-            learnable_scale=False,
+            learnable_scale=True,
             scale_init=4.0,
             gate_mode='joint'
         )
@@ -634,7 +634,7 @@ class Decoder(nn.Module):
             decode_channels,
             num_heads=4,
             window_size=window_size,
-            learnable_scale=False,
+            learnable_scale=True,
             scale_init=4.0,
             gate_mode='joint'
         )
