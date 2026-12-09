@@ -48,11 +48,11 @@ net = UNetFormer(num_classes=num_classes, pretrained=False,
                  pretrained_path='pretrain_weights/resnet18_imagenet.pth')
 
 # define the loss
-# 仅使用原有主损失：SoftCrossEntropyLoss + DiceLoss
-loss = UnetFormerLoss(ignore_index=ignore_index).main_loss
+# 恢复主损失和辅助损失
+loss = UnetFormerLoss(ignore_index=ignore_index)
 
-# 关闭辅助监督
-use_aux_loss = False
+# 启用辅助监督
+use_aux_loss = True
 
 # define the dataloader
 
