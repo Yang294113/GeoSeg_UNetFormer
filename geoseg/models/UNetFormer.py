@@ -255,7 +255,7 @@ class EfficientCrossFusion(nn.Module):
     def __init__(self,
                  in_channels=128,
                  decode_channels=64,
-                 num_heads=4,
+                 num_heads=1,
                  key_channels_ratio=4,
                  use_gate=False):
         super().__init__()
@@ -428,13 +428,14 @@ class EfficientCrossFusion(nn.Module):
         # Step 5. 合并多头与特征恢复
         # ==========================================
 
+        # 合并多头与特征恢复
         out = out.reshape(B, -1, H, W)
 
         # 输出投影
         out = self.proj(out)
 
-        # Decoder主残差连接与后处理
-        out = self.post_conv(D + out)
+        # 同时保留Decoder和Encoder的直接传递路径
+        out = self.post_conv(D + E + out)
 
         return out
 class FeatureRefinementHead(nn.Module):
@@ -447,7 +448,7 @@ class FeatureRefinementHead(nn.Module):
         self.fusion = EfficientCrossFusion(
             in_channels,
             decode_channels,
-            num_heads=4,
+            num_heads=1,
             key_channels_ratio=4,
             use_gate=use_gate
         )
@@ -513,7 +514,7 @@ class Decoder(nn.Module):
         self.p3 = EfficientCrossFusion(
             encoder_channels[-2],
             decode_channels,
-            num_heads=4,
+            num_heads=1,
             key_channels_ratio=4,
             use_gate=use_gate
         )
@@ -522,7 +523,7 @@ class Decoder(nn.Module):
         self.p2 = EfficientCrossFusion(
             encoder_channels[-3],
             decode_channels,
-            num_heads=4,
+            num_heads=1,
             key_channels_ratio=4,
             use_gate=use_gate
         )

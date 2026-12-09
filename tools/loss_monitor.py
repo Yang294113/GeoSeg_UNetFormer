@@ -1,4 +1,4 @@
-"""Real-time loss logging and post-training convergence diagnostics.
+"""Real-time loss and validation metric logging with post-training curves.
 
 Generated inside the active Lightning version directory:
   loss_batches.csv
@@ -6,8 +6,10 @@ Generated inside the active Lightning version directory:
   loss_epochs.csv
   loss_summary.json
   loss_curve.png
+  val_miou_curve.png
+  val_f1_curve.png
 
-Regenerate the curve after an interrupted run:
+Regenerate the curves after an interrupted run:
   python tools/loss_monitor.py --log-dir lightning_logs/.../version_0
 """
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import time
 from pathlib import Path
 from statistics import mean
@@ -478,18 +481,37 @@ def render_loss_curve(
     )
     fig.savefig(curve_path, bbox_inches="tight", facecolor="white")
     plt.close(fig)
-    return {
+    outputs = {
         "curve": curve_path,
         "epoch_csv": epoch_path,
         "summary_json": summary_path,
     }
+    for metric, label in (("val_mIoU", "mIoU"), ("val_F1", "F1")):
+        points = [
+            (row["epoch"], row[metric])
+            for row in epoch_rows
+            if row[metric] is not None and math.isfinite(row[metric])
+        ]
+        if not points:
+            continue
+        epochs, values = zip(*points)
+        metric_path = log_dir / f"{metric.lower()}_curve.png"
+        fig, ax = plt.subplots(figsize=(9, 5), dpi=150, layout="constrained")
+        ax.plot(epochs, values, color="#0F766E", marker="o", markersize=4)
+        ax.set(title=f"Validation {label}", xlabel="Epoch", ylabel=label)
+        ax.xaxis.get_major_locator().set_params(integer=True)
+        ax.grid(alpha=0.2)
+        fig.savefig(metric_path)
+        plt.close(fig)
+        outputs[metric] = metric_path
+    return outputs
 
 
 _CallbackBase = pl.Callback if pl is not None else object
 
 
 class LossMonitorCallback(_CallbackBase):
-    """Log each batch loss and render a curve when training ends."""
+    """Log batch loss and validation metrics, then render their curves."""
 
     def __init__(self, smooth_window: int = 101):
         super().__init__()
@@ -505,7 +527,10 @@ class LossMonitorCallback(_CallbackBase):
 
     def on_train_start(self, trainer, pl_module):
         self._close_files()
-        self._log_dir = _find_log_dir(trainer)
+        log_dir = _find_log_dir(trainer)
+        self._log_dir = log_dir if trainer.is_global_zero else None
+        if self._log_dir is None:
+            return
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._batch_handle, self._batch_writer = _open_csv(
             self._log_dir / "loss_batches.csv",
@@ -545,13 +570,14 @@ class LossMonitorCallback(_CallbackBase):
         batch_idx,
         dataloader_idx=0,
     ):
-        if getattr(trainer, "sanity_checking", False):
+        if self._val_writer is None or trainer.sanity_checking:
             return
         loss = _output_loss(outputs, ("loss_val", "val_loss"))
         if loss is not None:
             self._val_losses.append(loss)
 
-    def on_validation_epoch_end(self, trainer, pl_module):
+    def on_validation_end(self, trainer, pl_module):
+        # Lightning updates callback_metrics after the module's epoch-end hook.
         if getattr(trainer, "sanity_checking", False):
             self._val_losses = []
             return
@@ -578,8 +604,11 @@ class LossMonitorCallback(_CallbackBase):
             outputs = render_loss_curve(self._log_dir, self.smooth_window)
             print(f"[LossMonitor] curve: {outputs['curve']}")
             print(f"[LossMonitor] summary: {outputs['summary_json']}")
+            for metric in ("val_mIoU", "val_F1"):
+                if metric in outputs:
+                    print(f"[LossMonitor] {metric} curve: {outputs[metric]}")
         except Exception as exc:
-            print(f"[LossMonitor] WARNING: failed to render loss curve: {exc}")
+            print(f"[LossMonitor] WARNING: failed to render training curves: {exc}")
 
     def on_exception(self, trainer, pl_module, exception):
         self._close_files()
