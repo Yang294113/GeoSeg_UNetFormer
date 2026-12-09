@@ -401,6 +401,29 @@ def plot_records(records: list[EpochRecord], output_path: Path, status: str, log
     output_path.write_text("\n".join(canvas_parts), encoding="utf-8")
 
 
+def plot_validation_curves(records: list[EpochRecord], output_dir: Path) -> None:
+    from matplotlib.figure import Figure
+
+    for field, label, color in (
+        ("val_miou", "mIoU", "#D97706"),
+        ("val_f1", "F1", "#0F766E"),
+    ):
+        points = _pairs(records, field)
+        if not points:
+            continue
+
+        epochs, values = zip(*points)
+        figure = Figure(figsize=(9, 5), dpi=150, layout="constrained")
+        axis = figure.subplots()
+        axis.plot(epochs, [value * 100 for value in values], color=color, marker="o", markersize=4)
+        axis.set(title=f"Validation {label}", xlabel="Epoch", ylabel=f"{label} (%)")
+        axis.xaxis.get_major_locator().set_params(integer=True)
+        axis.grid(alpha=0.2)
+        path = output_dir / f"{field}_curve.png"
+        figure.savefig(path)
+        print(f"验证 {label} 曲线：{path}")
+
+
 def write_summary(path: Path, csv_path: Path, status: str, lines: list[str]):
     path.parent.mkdir(parents=True, exist_ok=True)
     content = [
@@ -434,6 +457,7 @@ def generate_training_report(
     summary_path = destination / "training_summary.txt"
     plot_records(records, plot_path, status, log_loss)
     write_summary(summary_path, csv_path, status, lines)
+    plot_validation_curves(records, destination)
     print(f"\n状态：{status}")
     for line in lines:
         print(f"- {line}")
@@ -448,7 +472,7 @@ def build_parser():
     )
     parser.add_argument("--csv", type=Path, help="Path to a Lightning metrics.csv file.")
     parser.add_argument("--metrics-root", type=Path, default=Path("lightning_logs"))
-    parser.add_argument("--output-dir", type=Path, help="Directory for SVG and summary output.")
+    parser.add_argument("--output-dir", type=Path, help="Directory for plots and summary output.")
     parser.add_argument("--watch", action="store_true", help="Refresh the report when metrics.csv changes.")
     parser.add_argument("--interval", type=float, default=15.0, help="Watch polling interval in seconds.")
     parser.add_argument("--window", type=int, default=10, help="Recent epochs used for trend estimation.")

@@ -254,7 +254,10 @@ def main():
     #正式开始训练
     trainer.fit(model=model, ckpt_path=config.resume_ckpt_path)
 
-    # 训练结束后自动生成 loss/mIoU 曲线和收敛摘要。
+    # 训练结束后生成综合报告，以及独立的验证 mIoU 和 F1 曲线。
+    if not trainer.is_global_zero:
+        return
+
     metrics_path = Path(logger.log_dir) / 'metrics.csv'
     if metrics_path.exists():
         from tools.monitor_training import generate_training_report

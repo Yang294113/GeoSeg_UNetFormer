@@ -660,67 +660,255 @@ class GL_VSS(nn.Module):
 
         return x
 
-class WF(nn.Module):
-    #eps就是epsilon（极小正数），用于防止数值计算不稳定。
-    def __init__(self, in_channels=128, decode_channels=128, eps=1e-8):
-        super(WF, self).__init__()
-        self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
-        #可学习融合权重，初始【1，1】
-        self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
-        self.eps = eps
-        self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
+# class WF(nn.Module):
+#     #eps就是epsilon（极小正数），用于防止数值计算不稳定。
+#     def __init__(self, in_channels=128, decode_channels=128, eps=1e-8):
+#         super(WF, self).__init__()
+#         self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
+#         #可学习融合权重，初始【1，1】
+#         self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
+#         self.eps = eps
+#         self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
+#
+#     def forward(self, x, res):
+#         #上采样
+#         x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
+#         #创建nn.ReLU()，再用(self.weights)去调用它，保证权重大于零
+#         weights = nn.ReLU()(self.weights)
+#         #权重归一化，让两个权重都在0-1之间，weight是两个数，利用广播机制对每个数做归一化
+#         fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
+#         #融合，融合前要对res做1*1conv保证通道数一致
+#         x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
+#         #融合后重新提取特征
+#         x = self.post_conv(x)
+#         return x
 
-    def forward(self, x, res):
-        #上采样
-        x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
-        #创建nn.ReLU()，再用(self.weights)去调用它，保证权重大于零
-        weights = nn.ReLU()(self.weights)
-        #权重归一化，让两个权重都在0-1之间，weight是两个数，利用广播机制对每个数做归一化
-        fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-        #融合，融合前要对res做1*1conv保证通道数一致
-        x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
-        #融合后重新提取特征
-        x = self.post_conv(x)
-        return x
-
-
-class FeatureRefinementHead(nn.Module):
-    def __init__(self, in_channels=64, decode_channels=64):
+class EfficientCrossFusion(nn.Module):
+    def __init__(self,
+                 in_channels=128,
+                 decode_channels=64,
+                 num_heads=1,
+                 key_channels_ratio=4,
+                 use_gate=False):
         super().__init__()
-        self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
 
-        self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
-        self.eps = 1e-8
-        self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
-        #注意这里不是普通卷积，这里设置了groups = decode_channels，groups是通道分组的意思，加入groups=G，则输入通道被平均分成 G 组，输出通道也被平均分成 G 组，每组完全隔绝，互不通信
-        #猜想：如果将这里的groups设置为别的值，也就是不是单纯的深度卷积，是否具有创新意义？
-        self.pa = nn.Sequential(nn.Conv2d(decode_channels, decode_channels, kernel_size=3, padding=1, groups=decode_channels),
-                                nn.Sigmoid())
-        self.ca = nn.Sequential(nn.AdaptiveAvgPool2d(1),#全局平均池化
-                                Conv(decode_channels, decode_channels//16, kernel_size=1),
-                                nn.ReLU6(),
-                                Conv(decode_channels//16, decode_channels, kernel_size=1),
-                                nn.Sigmoid())
+        if num_heads <= 0 or key_channels_ratio <= 0:
+            raise ValueError(
+                "num_heads and key_channels_ratio must be positive"
+            )
 
-        self.shortcut = ConvBN(decode_channels, decode_channels, kernel_size=1)
-        #轻量卷积，也就是深度卷积+1*1conv
-        self.proj = SeparableConvBN(decode_channels, decode_channels, kernel_size=3)
-        self.act = nn.ReLU6()
+        if decode_channels % key_channels_ratio != 0:
+            raise ValueError(
+                "decode_channels must be divisible by key_channels_ratio"
+            )
+
+        # Q、K的通道压缩比例，参考MSGCNet
+        key_channels = decode_channels // key_channels_ratio
+
+        if key_channels % num_heads != 0 or \
+                decode_channels % num_heads != 0:
+            raise ValueError(
+                "Q/K and V channels must be divisible by num_heads"
+            )
+
+        self.num_heads = num_heads
+        self.use_gate = use_gate
+
+        # ==========================================
+        # 1. 特征通道对齐与归一化
+        # 保留原来的DGCA设计
+        # ==========================================
+
+        self.pre_conv = Conv(
+            in_channels, decode_channels, kernel_size=1
+        )
+
+        self.norm_d = nn.BatchNorm2d(decode_channels)
+        self.norm_e = nn.BatchNorm2d(decode_channels)
+
+        # ==========================================
+        # 2. Q、K、V投影
+        # 参考MSGCNet EfficientCrossAttention
+        # Q、K进行通道压缩，V保持原通道数
+        # ==========================================
+
+        # Decoder生成Query
+        self.q = nn.Conv2d(
+            decode_channels, key_channels,
+            kernel_size=1, bias=False
+        )
+
+        # Encoder生成Key
+        self.k = nn.Conv2d(
+            decode_channels, key_channels,
+            kernel_size=1, bias=False
+        )
+
+        # Encoder生成Value
+        self.v = nn.Conv2d(
+            decode_channels, decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        # ==========================================
+        # 3. Gated Attention
+        # 仅实验2使用
+        # ==========================================
+
+        if use_gate:
+            self.gate_conv = nn.Conv2d(
+                decode_channels, num_heads,
+                kernel_size=1, bias=True
+            )
+
+            nn.init.zeros_(self.gate_conv.weight)
+            nn.init.zeros_(self.gate_conv.bias)
+
+        # ==========================================
+        # 4. 输出投影与后处理
+        # ==========================================
+
+        self.proj = nn.Conv2d(
+            decode_channels, decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        self.post_conv = ConvBNReLU(
+            decode_channels, decode_channels,
+            kernel_size=3
+        )
 
     def forward(self, x, res):
-        x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
-        weights = nn.ReLU()(self.weights)
-        fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-        x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
-        x = self.post_conv(x)
-        shortcut = self.shortcut(x)
-        pa = self.pa(x) * x
-        ca = self.ca(x) * x
-        x = pa + ca
-        x = self.proj(x) + shortcut
-        x = self.act(x)
 
-        return x
+        B, _, H, W = res.shape
+
+        # ==========================================
+        # Step 1. 特征对齐
+        # ==========================================
+
+        # Decoder空间尺寸与Encoder对齐
+        D = F.interpolate(
+            x,
+            size=(H, W),
+            mode='bilinear',
+            align_corners=False
+        )
+
+        # Encoder通道对齐
+        E = self.pre_conv(res)
+
+        # 分别进行BatchNorm
+        Dn = self.norm_d(D)
+        En = self.norm_e(E)
+
+        # ==========================================
+        # Step 2. 生成Q、K、V并拆分注意力头
+        # ==========================================
+
+        q = rearrange(
+            self.q(Dn),
+            'b (h d) y x -> b h d (y x)',
+            h=self.num_heads
+        )
+
+        k = rearrange(
+            self.k(En),
+            'b (h d) y x -> b h d (y x)',
+            h=self.num_heads
+        )
+
+        v = rearrange(
+            self.v(En),
+            'b (h d) y x -> b h d (y x)',
+            h=self.num_heads
+        )
+
+        # ==========================================
+        # Step 3. Efficient Cross Attention
+        # 参考MSGCNet官方源码
+        # ==========================================
+
+        # Q沿特征通道维度进行Softmax
+        q = F.softmax(q, dim=-2)
+
+        # K沿空间Token维度进行Softmax
+        k = F.softmax(k, dim=-1)
+
+        # 首先计算K与V之间的全局上下文
+        context = k @ v.transpose(-2, -1)
+
+        # 再利用Query检索全局上下文信息
+        out = context.transpose(-2, -1) @ q
+
+        # ==========================================
+        # Step 4. Gated Attention
+        # 仅当use_gate=True时执行
+        # ==========================================
+
+        if self.use_gate:
+
+            # Decoder生成逐位置、逐头门控分数
+            g = self.gate_conv(Dn)
+
+            # [B, heads, 1, H*W]
+            g = g.flatten(2).unsqueeze(2)
+
+            # Sigmoid门控
+            out = out * torch.sigmoid(g).to(out.dtype)
+
+        # ==========================================
+        # Step 5. 合并多头与特征恢复
+        # ==========================================
+
+        # 合并多头与特征恢复
+        out = out.reshape(B, -1, H, W)
+
+        # 输出投影
+        out = self.proj(out)
+
+        # 同时保留Decoder和Encoder的直接传递路径
+        out = self.post_conv(D + E + out)
+
+        return out
+
+
+# class FeatureRefinementHead(nn.Module):
+#     def __init__(self, in_channels=64, decode_channels=64):
+#         super().__init__()
+#         self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
+#
+#         self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
+#         self.eps = 1e-8
+#         self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
+#         #注意这里不是普通卷积，这里设置了groups = decode_channels，groups是通道分组的意思，加入groups=G，则输入通道被平均分成 G 组，输出通道也被平均分成 G 组，每组完全隔绝，互不通信
+#         #猜想：如果将这里的groups设置为别的值，也就是不是单纯的深度卷积，是否具有创新意义？
+#         self.pa = nn.Sequential(nn.Conv2d(decode_channels, decode_channels, kernel_size=3, padding=1, groups=decode_channels),
+#                                 nn.Sigmoid())
+#         self.ca = nn.Sequential(nn.AdaptiveAvgPool2d(1),#全局平均池化
+#                                 Conv(decode_channels, decode_channels//16, kernel_size=1),
+#                                 nn.ReLU6(),
+#                                 Conv(decode_channels//16, decode_channels, kernel_size=1),
+#                                 nn.Sigmoid())
+#
+#         self.shortcut = ConvBN(decode_channels, decode_channels, kernel_size=1)
+#         #轻量卷积，也就是深度卷积+1*1conv
+#         self.proj = SeparableConvBN(decode_channels, decode_channels, kernel_size=3)
+#         self.act = nn.ReLU6()
+#
+#     def forward(self, x, res):
+#         x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
+#         weights = nn.ReLU()(self.weights)
+#         fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
+#         x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
+#         x = self.post_conv(x)
+#         shortcut = self.shortcut(x)
+#         pa = self.pa(x) * x
+#         ca = self.ca(x) * x
+#         x = pa + ca
+#         x = self.proj(x) + shortcut
+#         x = self.act(x)
+#
+#         return x
 
 
 class AuxHead(nn.Module):
@@ -756,10 +944,20 @@ class Decoder(nn.Module):
         #b4,b3,b2都是自深向浅层attention，p3-p1都分别用作融合res3-res1
         self.b4 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
         self.b3 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
-        self.p3 = WF(encoder_channels[-2], decode_channels)
+        self.p3 = EfficientCrossFusion(
+            encoder_channels[-2],
+            decode_channels,
+            num_heads=1,
+            key_channels_ratio=4
+        )
 
         self.b2 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
-        self.p2 = WF(encoder_channels[-3], decode_channels)
+        self.p2 = EfficientCrossFusion(
+            encoder_channels[-3],
+            decode_channels,
+            num_heads=1,
+            key_channels_ratio=4
+        )
         #训练时，初始化这些变量用于辅助头
         if self.training:
             #分别用于4倍上采样和2倍上采样
@@ -767,7 +965,12 @@ class Decoder(nn.Module):
             self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
             self.aux_head = AuxHead(decode_channels, num_classes)
 
-        self.p1 = WF(encoder_channels[-4], decode_channels)
+        self.p1 = EfficientCrossFusion(
+            encoder_channels[-4],
+            decode_channels,
+            num_heads=1,
+            key_channels_ratio=4
+        )
         self.b1 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
 
         self.segmentation_head = nn.Sequential(ConvBNReLU(decode_channels, decode_channels),
