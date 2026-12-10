@@ -1,3 +1,4 @@
+#GLVss_ECA实验配置代码
 # Official Potsdam split config (GeoSeg style):
 #   train = 23 tiles (the 22 paper training tiles + 2_10)
 #   7_10  = excluded, its annotations contain errors (paper Sec. 4.1.1)
@@ -29,9 +30,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES#类别名称序列
 
-weights_name = "GLvss-ECA-e45" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
+weights_name = "GLvss-ECA-AMMB-e45" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
 weights_path = "model_weights/potsdam/{}".format(weights_name) #实验得到权重的存放路径
-test_weights_name = "GLvss-ECA-e45" #使用这个名字实验的权重来测试
+test_weights_name = "GLvss-ECA-AMMB-e45" #使用这个名字实验的权重来测试
 log_name = 'potsdam/{}'.format(weights_name) #实验日志存放路径
 monitor = 'val_F1' #保存最佳模型时观察的指标是val_F1
 monitor_mode = 'max' #F1越大越好

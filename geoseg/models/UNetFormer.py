@@ -1,3 +1,4 @@
+#GLVss_ECA代码
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -547,6 +548,282 @@ class FeatureEmbedding(nn.Module):
 
         # 保留 FeatureEmbedding 内部残差
         return out + fusion
+class CoordinateAttention(nn.Module):
+    def __init__(self, channels, reduction=16):
+        super().__init__()
+
+        hidden = max(8, channels // reduction)
+
+        self.conv1 = nn.Conv2d(
+            channels, hidden,
+            kernel_size=1,
+            bias=False
+        )
+
+        self.bn1 = nn.BatchNorm2d(hidden)
+        self.act = nn.SiLU()
+
+        self.conv_h = nn.Conv2d(
+            hidden, channels,
+            kernel_size=1,
+            bias=True
+        )
+
+        self.conv_w = nn.Conv2d(
+            hidden, channels,
+            kernel_size=1,
+            bias=True
+        )
+
+    def forward(self, x):
+
+        B, C, H, W = x.shape
+
+        # 沿宽方向池化，保留高度位置信息
+        x_h = x.mean(dim=3, keepdim=True)
+
+        # 沿高方向池化，保留宽度位置信息
+        x_w = x.mean(dim=2, keepdim=True)
+        x_w = x_w.permute(0, 1, 3, 2)
+
+        y = torch.cat([x_h, x_w], dim=2)
+
+        y = self.conv1(y)
+        y = self.bn1(y)
+        y = self.act(y)
+
+        y_h, y_w = torch.split(y, [H, W], dim=2)
+
+        y_w = y_w.permute(0, 1, 3, 2)
+
+        a_h = torch.sigmoid(self.conv_h(y_h))
+        a_w = torch.sigmoid(self.conv_w(y_w))
+
+        return x * a_h * a_w
+
+class AMMBMambaBlock(nn.Module):
+    def __init__(
+        self,
+        hidden_dim=64,
+        drop_path=0.,
+        d_state=16,
+    ):
+        super().__init__()
+
+        self.self_attention = Mamba_Block(
+            depth=1,
+            embed_dim=hidden_dim,
+            out_dim=hidden_dim,
+            ssm_cfg={'d_state': d_state},
+            bimamba_type='None'
+        )
+
+        self.drop_path = (
+            DropPath(drop_path)
+            if drop_path > 0.
+            else nn.Identity()
+        )
+
+    def forward(self, x):
+        return self.drop_path(self.self_attention(x))
+
+class X4GuidedComplementaryMamba(nn.Module):
+    def __init__(
+        self,
+        encoder_channels=(64, 128, 256, 512),
+        out_channels=64,
+        d_state=16,
+    ):
+        super().__init__()
+
+        c1, c2, c3, c4 = encoder_channels
+        d = out_channels
+
+        # ==========================================
+        # 1. Multi-scale projection
+        # ==========================================
+
+        self.proj1 = ConvBNReLU(c1, d, kernel_size=1)
+        self.proj2 = ConvBNReLU(c2, d, kernel_size=1)
+        self.proj3 = ConvBNReLU(c3, d, kernel_size=1)
+        self.proj4 = ConvBNReLU(c4, d, kernel_size=1)
+
+        # ==========================================
+        # 2. Unified relation modeling
+        # 7d -> d
+        # ==========================================
+
+        self.relation_reduce = ConvBNReLU(
+            7 * d,
+            d,
+            kernel_size=1
+        )
+
+        # ==========================================
+        # 3. Coordinate Attention
+        # ==========================================
+
+        self.ca = CoordinateAttention(
+            d,
+            reduction=16
+        )
+
+        # ==========================================
+        # 4. Spatial gate generator
+        # ==========================================
+
+        self.gate = nn.Sequential(
+
+            nn.Conv2d(
+                d, d,
+                kernel_size=3,
+                padding=1,
+                groups=d,
+                bias=False
+            ),
+
+            nn.BatchNorm2d(d),
+            nn.ReLU(inplace=True),
+
+            nn.Conv2d(
+                d, 3,
+                kernel_size=1,
+                bias=True
+            )
+        )
+
+        # ==========================================
+        # 5. Complementary feature fusion
+        # ==========================================
+
+        self.fusion = nn.Sequential(
+
+            ConvBNReLU(
+                4 * d,
+                d,
+                kernel_size=1
+            ),
+
+            SeparableConvBNReLU(
+                d,
+                d,
+                kernel_size=3
+            )
+        )
+
+        # ==========================================
+        # 6. Mamba global modeling
+        # 固定启用AMMB专用Mamba
+        # ==========================================
+
+        self.mamba = AMMBMambaBlock(
+            hidden_dim=d,
+            drop_path=0.,
+            d_state=d_state
+        )
+
+    def forward(self, res1, res2, res3, res4):
+
+        target_size = res4.shape[-2:]
+
+        # ==========================================
+        # Step 1. 空间对齐 + 通道对齐
+        # ==========================================
+
+        z1 = F.interpolate(
+            res1,
+            size=target_size,
+            mode='bilinear',
+            align_corners=False
+        )
+        z1 = self.proj1(z1)
+
+        z2 = F.interpolate(
+            res2,
+            size=target_size,
+            mode='bilinear',
+            align_corners=False
+        )
+        z2 = self.proj2(z2)
+
+        z3 = F.interpolate(
+            res3,
+            size=target_size,
+            mode='bilinear',
+            align_corners=False
+        )
+        z3 = self.proj3(z3)
+
+        z4 = self.proj4(res4)
+
+        # ==========================================
+        # Step 2. X4-guided discrepancy modeling
+        # ==========================================
+
+        d1 = torch.abs(z1 - z4)
+        d2 = torch.abs(z2 - z4)
+        d3 = torch.abs(z3 - z4)
+
+        # ==========================================
+        # Step 3. Unified relation feature
+        # ==========================================
+
+        relation = torch.cat(
+            [z1, z2, z3, z4, d1, d2, d3],
+            dim=1
+        )
+
+        relation = self.relation_reduce(relation)
+
+        # ==========================================
+        # Step 4. Coordinate-aware enhancement
+        # ==========================================
+
+        relation = self.ca(relation)
+
+        # ==========================================
+        # Step 5. Generate spatial gates
+        # ==========================================
+
+        gate = self.gate(relation)
+        gate = torch.sigmoid(gate)
+
+        g1 = gate[:, 0:1, :, :]
+        g2 = gate[:, 1:2, :, :]
+        g3 = gate[:, 2:3, :, :]
+
+        # ==========================================
+        # Step 6. Complementary information selection
+        # ==========================================
+
+        c1 = g1 * z1
+        c2 = g2 * z2
+        c3 = g3 * z3
+
+        # ==========================================
+        # Step 7. Multi-scale fusion
+        # ==========================================
+
+        fusion = torch.cat(
+            [z4, c1, c2, c3],
+            dim=1
+        )
+
+        fusion = self.fusion(fusion)
+
+        # ==========================================
+        # Step 8. Mamba global modeling
+        # ==========================================
+
+        global_feature = self.mamba(fusion)
+
+        # ==========================================
+        # Step 9. X4 residual
+        # ==========================================
+
+        out = global_feature + z4
+
+        return out
 
 class MambaBlock(nn.Module):
     def __init__(
@@ -939,8 +1216,7 @@ class Decoder(nn.Module):
                  window_size=8,
                  num_classes=6):
         super(Decoder, self).__init__()
-        #用作压缩res4通道，encoder_channels[-1]为512
-        self.pre_conv = ConvBN(encoder_channels[-1], decode_channels, kernel_size=1)
+
         #b4,b3,b2都是自深向浅层attention，p3-p1都分别用作融合res3-res1
         self.b4 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
         self.b3 = GL_VSS(dim=decode_channels, depth=1, drop_path=0., d_state=16)
@@ -980,7 +1256,7 @@ class Decoder(nn.Module):
 
     def forward(self, res1, res2, res3, res4, h, w):
         if self.training:
-            x = self.b4(self.pre_conv(res4))
+            x = self.b4(res4)
             h4 = self.up4(x)#不是用于主干融合，而是辅助头
             #加权融合x，res3
             x = self.p3(x, res3)
@@ -1007,7 +1283,7 @@ class Decoder(nn.Module):
             #返回主预测和辅助预测
             return x,ah
         else:#验证或测试模式没有辅助头
-            x = self.b4(self.pre_conv(res4))
+            x = self.b4(res4)
             x = self.p3(x, res3)
             x = self.b3(x)
 
@@ -1066,10 +1342,30 @@ class UNetFormer(nn.Module):
                                               out_indices=(1, 2, 3, 4), pretrained=True)
         else:
             print('[UNetFormer] No pretrained weights loaded, training from scratch.')
-        
+
         encoder_channels = self.backbone.feature_info.channels()
 
-        self.decoder = Decoder(encoder_channels, decode_channels, dropout, window_size, num_classes)
+        # ==========================================
+        # AMMB：编码器末端多尺度互补特征增强
+        # ==========================================
+
+        self.x4_enhance = X4GuidedComplementaryMamba(
+            encoder_channels=encoder_channels,
+            out_channels=decode_channels,
+            d_state=16
+        )
+
+        # ==========================================
+        # Decoder：GLvss + ECA
+        # ==========================================
+
+        self.decoder = Decoder(
+            encoder_channels,
+            decode_channels,
+            dropout,
+            window_size,
+            num_classes
+        )
 
     def set_gate_weight_capture(self, enabled):
         """Enable/disable diagnostic caching for all decoder GL-VSS stages."""
@@ -1083,13 +1379,54 @@ class UNetFormer(nn.Module):
         }
 
     def forward(self, x):
-        #记录原图尺寸，便于最后预测完恢复，（提取张量 x 形状（Size）中的最后两个维度赋值给变量 h 和 w）
-        h, w = x.size()[-2:]#-2代表倒数第二个位置（起始索引），: 代表一直取到末尾（结束索引）。
-        #提取Backbone特征
+
+        # 记录原始输入尺寸
+        h, w = x.size()[-2:]
+
+        # ==========================================
+        # 1. ResNet18 Encoder
+        # ==========================================
+
         res1, res2, res3, res4 = self.backbone(x)
+
+        # ==========================================
+        # 2. AMMB
+        # 对X4进行多尺度互补增强
+        # ==========================================
+
+        res4 = self.x4_enhance(
+            res1,
+            res2,
+            res3,
+            res4
+        )
+
+        # ==========================================
+        # 3. Decoder：GLvss + ECA
+        # ==========================================
+
         if self.training:
-            x, ah = self.decoder(res1, res2, res3, res4, h, w)
+
+            x, ah = self.decoder(
+                res1,
+                res2,
+                res3,
+                res4,
+                h,
+                w
+            )
+
             return x, ah
+
         else:
-            x = self.decoder(res1, res2, res3, res4, h, w)
-        return x
+
+            x = self.decoder(
+                res1,
+                res2,
+                res3,
+                res4,
+                h,
+                w
+            )
+
+            return x
