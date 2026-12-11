@@ -8,12 +8,12 @@
 from torch.utils.data import DataLoader
 from geoseg.losses import *
 from geoseg.datasets.potsdam_dataset import *
-from geoseg.models.UNetFormer import UNetFormer
+from geoseg.models.ResNet18UNet import ResNet18UNet
 from tools.utils import Lookahead
 from tools.utils import process_model_params
 
 # training hparam
-max_epoch = 105
+max_epoch = 45
 ignore_index = len(CLASSES)#忽略标签，不属于任何有效类别，可被用作不参与损失计算的像素
 train_batch_size = 8
 val_batch_size = 8
@@ -24,9 +24,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES#类别名称序列
 
-weights_name = "unetformer-r18-768crop-ms-e105-basewatchloss" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
+weights_name = "U-net -e45" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
 weights_path = "model_weights/potsdam/{}".format(weights_name) #实验得到权重的存放路径
-test_weights_name = "unetformer-r18-768crop-ms-e105-basewatchloss" #使用这个名字实验的权重来测试
+test_weights_name = "U-net -e45" #使用这个名字实验的权重来测试
 log_name = 'potsdam/{}'.format(weights_name) #实验日志存放路径
 monitor = 'val_F1' #保存最佳模型时观察的指标是val_F1
 monitor_mode = 'max' #F1越大越好
@@ -38,20 +38,33 @@ gpus = 'auto'  # 默认或 GPU ID：[0] 或 GPU 数量：2，更多设置可以�
 resume_ckpt_path = None  # 是否继续使用检查点进行训练，默认值为无。断点续训：恢复整个训练现场，继续原来的epoch、优化器和学习率状态。
 
 #  define the network
-net = UNetFormer(num_classes=num_classes, pretrained=False, 
-                 pretrained_path='pretrain_weights/resnet18_imagenet.pth')
+use_aux_loss = False
+
+net = ResNet18UNet(
+    decode_channels=64,
+    dropout=0.1,
+    backbone_name='swsl_resnet18',
+    num_classes=num_classes,
+    pretrained=False,
+    pretrained_path='pretrain_weights/resnet18_imagenet.pth',
+    use_aux_loss=use_aux_loss
+)
 
 # define the loss
-loss = UnetFormerLoss(ignore_index=ignore_index)
-use_aux_loss = True #启用辅助损失
+# 仅使用原有主损失：SoftCrossEntropyLoss + DiceLoss
+loss = UnetFormerLoss(ignore_index=ignore_index).main_loss
+
+# 关闭辅助监督
+use_aux_loss = False
 
 # define the dataloader
 
-train_dataset = PotsdamDataset(data_root='data/potsdam/train', mode='train',
+train_dataset = PotsdamDataset(data_root='data/potsdam_official/train', mode='train',
                                mosaic_ratio=0.25, transform=train_aug)
 #mosaic_ratio=0.25表示训练时有25%的概率执行Mosaic数据增强，train_aug是Albumentations的增强流水线
-val_dataset = PotsdamDataset(data_root='data/potsdam/val', transform=val_aug)
-test_dataset = PotsdamDataset(data_root='data/potsdam/test',
+#官方代码的做法：验证集直接指向测试集目录
+val_dataset = PotsdamDataset(data_root='data/potsdam_official/test', transform=val_aug)
+test_dataset = PotsdamDataset(data_root='data/potsdam_official/test',
                               transform=val_aug)
 
 train_loader = DataLoader(dataset=train_dataset,
