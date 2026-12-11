@@ -30,9 +30,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES#类别名称序列
 
-weights_name = "GLvss-ECA-AMMB-e45" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
+weights_name = "GLvss-ECA-AMMB-e45-noaux" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
 weights_path = "model_weights/potsdam/{}".format(weights_name) #实验得到权重的存放路径
-test_weights_name = "GLvss-ECA-AMMB-e45" #使用这个名字实验的权重来测试
+test_weights_name = "GLvss-ECA-AMMB-e45-noaux" #使用这个名字实验的权重来测试
 log_name = 'potsdam/{}'.format(weights_name) #实验日志存放路径
 monitor = 'val_F1' #保存最佳模型时观察的指标是val_F1
 monitor_mode = 'max' #F1越大越好
@@ -54,11 +54,11 @@ net = UNetFormer(num_classes=num_classes, pretrained=False,
                  pretrained_path='pretrain_weights/resnet18_imagenet.pth')
 
 # define the loss
-# 恢复主损失和辅助损失
-loss = UnetFormerLoss(ignore_index=ignore_index)
+# 仅使用原有主损失：SoftCrossEntropyLoss + DiceLoss
+loss = UnetFormerLoss(ignore_index=ignore_index).main_loss
 
-# 启用辅助监督
-use_aux_loss = True
+# 关闭辅助监督
+use_aux_loss = False
 
 # define the dataloader
 

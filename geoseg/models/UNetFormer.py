@@ -1,4 +1,3 @@
-#GLVss_ECA代码
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -8,8 +7,7 @@ from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 import timm
 import os
 import torch.utils.checkpoint as checkpoint
-from functools import partial
-from typing import Callable
+
 
 from geoseg.models.umamba_v12.ssm import Mamba_Block
 
@@ -76,179 +74,6 @@ class SeparableConv(nn.Sequential):
             nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
         )
 
-# #视觉Transformer里的FFN，等价于Transformer原始的nn.Linear()，因为输入没有flatten，所以就nn.Conv2d()
-# class Mlp(nn.Module):
-#     def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.ReLU6, drop=0.):
-#         super().__init__()
-#         out_features = out_features or in_features
-#         hidden_features = hidden_features or in_features
-#         self.fc1 = nn.Conv2d(in_features, hidden_features, 1, 1, 0, bias=True)
-#         self.act = act_layer()
-#         self.fc2 = nn.Conv2d(hidden_features, out_features, 1, 1, 0, bias=True)
-#         self.drop = nn.Dropout(drop, inplace=True)
-#
-#     def forward(self, x):
-#         x = self.fc1(x)
-#         x = self.act(x)
-#         x = self.drop(x)
-#         x = self.fc2(x)
-#         x = self.drop(x)
-#         return x
-
-
-# class GlobalLocalAttention(nn.Module):
-#     def __init__(self,
-#                  dim=256,#输入通道
-#                  num_heads=16,#多头注意力数量
-#                  qkv_bias=False,
-#                  window_size=8,
-#                  relative_pos_embedding=True
-#                  ):
-#         super().__init__()
-#         self.num_heads = num_heads
-#         head_dim = dim // self.num_heads#计算每个头维度
-#         self.scale = head_dim ** -0.5#用head_dim的负二分之一次方缩放Q和K转置的乘积，防止注意力分数过大，softmax变成one-hot
-#         self.ws = window_size
-#         #QKV生成
-#         self.qkv = Conv(dim, 3*dim, kernel_size=1, bias=qkv_bias)#输入dim，输出3dim，然后拆qkv
-#         #Local分支，注意用的是Conv+BN
-#         self.local1 = ConvBN(dim, dim, kernel_size=3)
-#         self.local2 = ConvBN(dim, dim, kernel_size=1)
-#         #输出投影，这里kernel_size=window_size是为了增强窗口间的信息交互
-#         self.proj = SeparableConvBN(dim, dim, kernel_size=window_size)
-#         #两个平均池化，一个沿高度方向，一个沿宽度方向
-#         self.attn_x = nn.AvgPool2d(kernel_size=(window_size, 1), stride=1,  padding=(window_size//2 - 1, 0))
-#         self.attn_y = nn.AvgPool2d(kernel_size=(1, window_size), stride=1, padding=(0, window_size//2 - 1))
-#         #相对位置编码，attention需要记录token之间的相对位置
-#         self.relative_pos_embedding = relative_pos_embedding
-#         #相对位置告诉模型“两个token离多远”，相对位置偏置告诉模型“这个距离关系重要不重要”，
-#         #相对位置一般都可以直接算出来，而相对位置偏置需要学习，是可学习的参数
-#         if self.relative_pos_embedding:
-#             # define a parameter table of relative position bias，建立相对位置偏置表
-#             self.relative_position_bias_table = nn.Parameter(
-#                 torch.zeros((2 * window_size - 1) * (2 * window_size - 1), num_heads))  # 2*Wh-1 * 2*Ww-1, nH
-#
-#             # get pair-wise relative position index for each token inside the window
-#             #获取窗口内每个token对相对位置索引，就是index
-#             coords_h = torch.arange(self.ws)
-#             coords_w = torch.arange(self.ws)
-#             #先生成坐标，以便后续计算相对位置
-#             #meshgrid会根据两个一维数据生成对应的二维坐标，stack会根据meshgrid生成的两个tensor矩阵在新的维度上合并起来
-#             coords = torch.stack(torch.meshgrid([coords_h, coords_w]))  # 2, Wh, Ww，第0个通道：每个像素的高度坐标，第1个通道：每个像素的宽度坐标
-#             coords_flatten = torch.flatten(coords, 1)  # 2, Wh*Ww，把coords从第一维开始压平，让每个token都能找到坐标
-#             #开始计算坐标差值
-#             relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]  # 2, Wh*Ww, Wh*Ww
-#             relative_coords = relative_coords.permute(1, 2, 0).contiguous()  # Wh*Ww, Wh*Ww, 2
-#             #数组索引不能为复数，转换成从0开始
-#             relative_coords[:, :, 0] += self.ws - 1  # shift to start from 0
-#             relative_coords[:, :, 1] += self.ws - 1
-#             #二维坐标转一维index
-#             relative_coords[:, :, 0] *= 2 * self.ws - 1
-#             #生成二维relative_position_index
-#             relative_position_index = relative_coords.sum(-1)  # Wh*Ww, Wh*Ww
-#             #注册buffer，区别于Parameter，它不会更新，没有梯度，只是固定的坐标关系，但是是模型的一部分
-#             self.register_buffer("relative_position_index", relative_position_index)
-#             #使用标准差为 0.02 的截断正态分布随机初始化 relative_position_bias_table
-#             trunc_normal_(self.relative_position_bias_table, std=.02)
-#
-#     def pad(self, x, ps):
-#         _, _, H, W = x.size()
-#         if W % ps != 0:
-#             x = F.pad(x, (0, ps - W % ps), mode='reflect')
-#         if H % ps != 0:
-#             x = F.pad(x, (0, 0, 0, ps - H % ps), mode='reflect')
-#         return x
-#     #为了输出阶段尺寸和输入保持一致做的padding
-#     def pad_out(self, x):
-#         x = F.pad(x, pad=(0, 1, 0, 1), mode='reflect')
-#         return x
-#
-#     def forward(self, x):
-#         B, C, H, W = x.shape
-#         #局部卷积分支
-#         local = self.local2(x) + self.local1(x)
-#
-#         x = self.pad(x, self.ws)
-#         B, C, Hp, Wp = x.shape
-#         qkv = self.qkv(x)
-#         #拆分为QKV矩阵，各参数和论文图4(b)对应为：[B,3*h*C/h,H/w*w,W/w*w]->[3，B*H/w*W/w,h,w*w,C/h]（由此也可见论文的图中少了一个h）
-#         #解释:若batchsize=8，每个图片的窗口数为H/w*W/w，则一共的窗口数就为B*H/w*W/w，每个窗口单独attention，对于每个window的每个head，都需要计算形状为w*w×C/h的Q和C/h×w*w的K的转置的乘积
-#         q, k, v = rearrange(qkv, 'b (qkv h d) (hh ws1) (ww ws2) -> qkv (b hh ww) h (ws1 ws2) d', h=self.num_heads,
-#                             d=C//self.num_heads, hh=Hp//self.ws, ww=Wp//self.ws, qkv=3, ws1=self.ws, ws2=self.ws)#然后python再把rearrange传回的一个tensor沿第0维度分别赋值给q，k，v
-#         #Attention计算，@表示矩阵乘法，等价于torch.matmul(A, B)。transpose(-2, -1)就是交换最后两个维度
-#         #注意：矩阵乘法只作用于最后两个维度，所以这里也就是不同窗口信息不会产生交互的原因
-#         #batch维度=B,head维度=h，GPU会同时并行计算每个B下的h个窗口注意力
-#         dots = (q @ k.transpose(-2, -1)) * self.scale#注意：经过矩阵乘法后，dots形状为[batch_window, head,w*w,w*w]
-#         # 加上相对位置偏置，窗口8*8，那么self.relative_position_index.shape是[64,64]
-#         if self.relative_pos_embedding:
-#             relative_position_bias = self.relative_position_bias_table[
-#                 self.relative_position_index.view(-1)#把二维矩阵拉平成一维（为了一次性取出偏置表中元素）
-#             ].view(
-#                 self.ws * self.ws,
-#                 self.ws * self.ws, -1)  # Wh*Ww,Wh*Ww,nH（-1就是根据剩下的数自动算形状，这里就是nH），形状统一，拉平成一维并快速查找出每一个token pair对应的位置偏置后，再转化成跟q @ k.transpose(-2, -1)一样的形状
-#             relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous()  # nH, Wh*Ww, Wh*Ww
-#             #为了广播加法，增加一个batch_window维度，和dots的形状保持一致
-#             #注意，每个batch_window是共享一个relative_position_bias的，relative_position_bias学习的是通用空间关系，例如“相邻像素通常更相关”
-#             dots += relative_position_bias.unsqueeze(0)
-#         #得到注意力权重，沿着每一行做softmax（每一行代表着一个query应该关注哪些key。）
-#         attn = dots.softmax(dim=-1)
-#         #融合信息，加权V
-#         attn = attn @ v
-#         #恢复图片结构，恢复成了[B，C,Hp,Wp]，每个head的信息也在此时融合了
-#         attn = rearrange(attn, '(b hh ww) h (ws1 ws2) d -> b (h d) (hh ws1) (ww ws2)', h=self.num_heads,
-#                          d=C//self.num_heads, hh=Hp//self.ws, ww=Wp//self.ws, ws1=self.ws, ws2=self.ws)
-#         #去padding，从Hp,Wp恢复成H，W。B和C维度保持不变，取前H行和前W列
-#         attn = attn[:, :, :H, :W]
-#         #进行十字窗口上下文交互模块，其实就是分别在水平方向和垂直方向上做平均池化，然后相加
-#         #一个在底部反射填充一行，一个在右边反射填充一行，确保输入输出尺寸一致
-#         out = self.attn_x(F.pad(attn, pad=(0, 0, 0, 1), mode='reflect')) + \
-#               self.attn_y(F.pad(attn, pad=(0, 1, 0, 0), mode='reflect'))
-#         #全局分支和局部分支结果相加
-#         out = out + local
-#         out = self.pad_out(out)
-#         out = self.proj(out)
-#         # print(out.size())
-#         out = out[:, :, :H, :W]
-#
-#         return out
-
-# #Transformer Block，对融合后的feature进行上下文增强
-# class Block(nn.Module):
-#     def __init__(self, dim=256, num_heads=16,  mlp_ratio=4., qkv_bias=False, drop=0., attn_drop=0.,
-#                  drop_path=0., act_layer=nn.ReLU6, norm_layer=nn.BatchNorm2d, window_size=8):#DropPath随机深度，随机丢弃某个残差分支
-#         super().__init__()
-#         self.norm1 = norm_layer(dim)
-#         self.attn = GlobalLocalAttention(dim, num_heads=num_heads, qkv_bias=qkv_bias, window_size=window_size)
-#         #若drop_path=0.1，就是训练时有10％概率丢弃Attention分支，这里是0.，执行nn.Identity()恒等映射
-#         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
-#         #构建MLP，dim * mlp_ratio是mlp隐藏层数量，升维学习更多组合
-#         mlp_hidden_dim = int(dim * mlp_ratio)
-#         self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, out_features=dim, act_layer=act_layer, drop=drop)
-#         self.norm2 = norm_layer(dim)
-#
-#     def forward(self, x):
-#         #两个残差，计算完注意力后进行一次，做完mlp后进行一次，通过这两行也能看出整个Block的结构图
-#         x = x + self.drop_path(self.attn(self.norm1(x)))
-#         x = x + self.drop_path(self.mlp(self.norm2(x)))
-#
-#         return x
-
-# class ChannelAttention(nn.Module):
-#     def __init__(self, inp, ratio=16):
-#         super(ChannelAttention, self).__init__()
-#         self.avg_pool = nn.AdaptiveAvgPool2d(1)
-#         self.max_pool = nn.AdaptiveMaxPool2d(1)
-# 
-#         self.fc1 = nn.Conv2d(inp, inp // ratio, 1, bias=False)
-#         self.relu1 = nn.ReLU()
-#         self.fc2 = nn.Conv2d(inp // ratio, inp, 1, bias=False)
-#         self.sigmoid = nn.Sigmoid()
-# 
-#     def forward(self, x):
-#         avg_out = self.fc2(self.relu1(self.fc1(self.avg_pool(x))))
-#         max_out = self.fc2(self.relu1(self.fc1(self.max_pool(x))))
-#         out = avg_out + max_out
-#         return self.sigmoid(out)
 
 class IdentityBlock(nn.Module):
     def __init__(self, in_channel, kernel_size, filters, rate=1):
@@ -937,29 +762,6 @@ class GL_VSS(nn.Module):
 
         return x
 
-# class WF(nn.Module):
-#     #eps就是epsilon（极小正数），用于防止数值计算不稳定。
-#     def __init__(self, in_channels=128, decode_channels=128, eps=1e-8):
-#         super(WF, self).__init__()
-#         self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
-#         #可学习融合权重，初始【1，1】
-#         self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
-#         self.eps = eps
-#         self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
-#
-#     def forward(self, x, res):
-#         #上采样
-#         x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
-#         #创建nn.ReLU()，再用(self.weights)去调用它，保证权重大于零
-#         weights = nn.ReLU()(self.weights)
-#         #权重归一化，让两个权重都在0-1之间，weight是两个数，利用广播机制对每个数做归一化
-#         fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-#         #融合，融合前要对res做1*1conv保证通道数一致
-#         x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
-#         #融合后重新提取特征
-#         x = self.post_conv(x)
-#         return x
-
 class EfficientCrossFusion(nn.Module):
     def __init__(self,
                  in_channels=128,
@@ -1149,45 +951,6 @@ class EfficientCrossFusion(nn.Module):
         return out
 
 
-# class FeatureRefinementHead(nn.Module):
-#     def __init__(self, in_channels=64, decode_channels=64):
-#         super().__init__()
-#         self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
-#
-#         self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
-#         self.eps = 1e-8
-#         self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
-#         #注意这里不是普通卷积，这里设置了groups = decode_channels，groups是通道分组的意思，加入groups=G，则输入通道被平均分成 G 组，输出通道也被平均分成 G 组，每组完全隔绝，互不通信
-#         #猜想：如果将这里的groups设置为别的值，也就是不是单纯的深度卷积，是否具有创新意义？
-#         self.pa = nn.Sequential(nn.Conv2d(decode_channels, decode_channels, kernel_size=3, padding=1, groups=decode_channels),
-#                                 nn.Sigmoid())
-#         self.ca = nn.Sequential(nn.AdaptiveAvgPool2d(1),#全局平均池化
-#                                 Conv(decode_channels, decode_channels//16, kernel_size=1),
-#                                 nn.ReLU6(),
-#                                 Conv(decode_channels//16, decode_channels, kernel_size=1),
-#                                 nn.Sigmoid())
-#
-#         self.shortcut = ConvBN(decode_channels, decode_channels, kernel_size=1)
-#         #轻量卷积，也就是深度卷积+1*1conv
-#         self.proj = SeparableConvBN(decode_channels, decode_channels, kernel_size=3)
-#         self.act = nn.ReLU6()
-#
-#     def forward(self, x, res):
-#         x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
-#         weights = nn.ReLU()(self.weights)
-#         fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-#         x = fuse_weights[0] * self.pre_conv(res) + fuse_weights[1] * x
-#         x = self.post_conv(x)
-#         shortcut = self.shortcut(x)
-#         pa = self.pa(x) * x
-#         ca = self.ca(x) * x
-#         x = pa + ca
-#         x = self.proj(x) + shortcut
-#         x = self.act(x)
-#
-#         return x
-
-
 class AuxHead(nn.Module):
 
     def __init__(self, in_channels=64, num_classes=8):
@@ -1234,12 +997,12 @@ class Decoder(nn.Module):
             num_heads=1,
             key_channels_ratio=4
         )
-        #训练时，初始化这些变量用于辅助头
-        if self.training:
-            #分别用于4倍上采样和2倍上采样
-            self.up4 = nn.UpsamplingBilinear2d(scale_factor=4)
-            self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
-            self.aux_head = AuxHead(decode_channels, num_classes)
+        # #训练时，初始化这些变量用于辅助头
+        # if self.training:
+        #     #分别用于4倍上采样和2倍上采样
+        #     self.up4 = nn.UpsamplingBilinear2d(scale_factor=4)
+        #     self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
+        #     self.aux_head = AuxHead(decode_channels, num_classes)
 
         self.p1 = EfficientCrossFusion(
             encoder_channels[-4],
@@ -1255,48 +1018,41 @@ class Decoder(nn.Module):
         self.init_weight()
 
     def forward(self, res1, res2, res3, res4, h, w):
-        if self.training:
-            x = self.b4(res4)
-            h4 = self.up4(x)#不是用于主干融合，而是辅助头
-            #加权融合x，res3
-            x = self.p3(x, res3)
-            x = self.b3(x)
-            h3 = self.up3(x)
-            #加权融合x，res2
-            x = self.p2(x, res2)
-            x = self.b2(x)
-            h2 = x
-            # 先上采样并与res1进行加权融合
-            x = self.p1(x, res1)
 
-            # 融合后的高分辨率特征送入GL_VSS进行Global-Local特征建模
-            x = self.b1(x)
+        # 1/32：压缩通道并进行全局-局部特征建模
+        x = self.b4(res4)
 
-            # 结果送入分割头进行最终预测
-            x = self.segmentation_head(x)
-            #生成逐像素分类结果后上采样，恢复到原图尺寸
-            x = F.interpolate(x, size=(h, w), mode='bilinear', align_corners=False)
-            # #辅助分支开始融合特征
-            ah = h4 + h3 + h2
-            # #生成辅助预测
-            ah = self.aux_head(ah, h, w)
-            #返回主预测和辅助预测
-            return x,ah
-        else:#验证或测试模式没有辅助头
-            x = self.b4(res4)
-            x = self.p3(x, res3)
-            x = self.b3(x)
+        # 1/32 → 1/16，与res3融合
+        x = self.p3(x, res3)
 
-            x = self.p2(x, res2)
-            x = self.b2(x)
+        # 1/16：全局-局部特征建模
+        x = self.b3(x)
 
-            x = self.p1(x, res1)
-            x = self.b1(x)
+        # 1/16 → 1/8，与res2融合
+        x = self.p2(x, res2)
 
-            x = self.segmentation_head(x)
-            x = F.interpolate(x, size=(h, w), mode='bilinear', align_corners=False)
+        # 1/8：全局-局部特征建模
+        x = self.b2(x)
 
-            return x
+        # 1/8 → 1/4，与res1融合
+        x = self.p1(x, res1)
+
+        # 1/4：全局-局部特征建模
+        x = self.b1(x)
+
+
+        x = self.segmentation_head(x)
+
+        # 恢复至原图尺寸
+        x = F.interpolate(
+            x,
+            size=(h, w),
+            mode='bilinear',
+            align_corners=False
+        )
+
+        # 只返回主预测结果
+        return x
     #权重初始化，实际上当前什么也没做
     def init_weight(self):
         #self.children()会遍历当前类所有第一层的子模块
@@ -1405,28 +1161,7 @@ class UNetFormer(nn.Module):
         # 3. Decoder：GLvss + ECA
         # ==========================================
 
-        if self.training:
+        # 解码器只返回主预测结果
+        x = self.decoder(res1, res2, res3, res4, h, w)
 
-            x, ah = self.decoder(
-                res1,
-                res2,
-                res3,
-                res4,
-                h,
-                w
-            )
-
-            return x, ah
-
-        else:
-
-            x = self.decoder(
-                res1,
-                res2,
-                res3,
-                res4,
-                h,
-                w
-            )
-
-            return x
+        return x
