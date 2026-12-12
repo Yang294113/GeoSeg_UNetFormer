@@ -1,9 +1,10 @@
-# ResNet18-UNet + GL-VSS: single-module ablation, no auxiliary head.
+# ResNet18-UNet + GL-VSS + ECA: two-module ablation, no auxiliary head.
 import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import timm
+from einops import rearrange
 from timm.models.layers import DropPath
 from geoseg.models.umamba_v12.ssm import Mamba_Block
 import torch.utils.checkpoint as checkpoint
@@ -262,11 +263,11 @@ class FeatureEmbedding(nn.Module):
         shape:
         x, y -> [B, C, H, W]
         """
-
+        sum = x+y
         # =================================================
         # 2. 构造 Global-Local 关系信息
         # ==========    =======================================
-        sum = x+y
+
         # 差异信息：
         # 表示 Global 与 Local 在当前位置、当前通道上的差异
         diff = torch.abs(x - y)
@@ -325,7 +326,7 @@ class FeatureEmbedding(nn.Module):
         fusion = self.conv1(adaptive_fusion)
         out = self.conv2(sum)
 
-        # FeatureEmbedding 内部残差
+        # 保留 FeatureEmbedding 内部残差
         return out + fusion
 
 class MambaBlock(nn.Module):
@@ -436,22 +437,205 @@ class GL_VSS(nn.Module):
 
         # 注意：
         # UMFormer 原版这里会 ×2 上采样
-        # 这里删除，因为 UNetFormer 的 WF / FRH 负责上采样
+        # 当前由 ECA 负责解码阶段的上采样
 
         return x
 
-class UpConcat(nn.Module):
-    def __init__(self, skip_channels, decode_channels=64):
+class Conv(nn.Sequential):
+    def __init__(self, in_channels, out_channels, kernel_size=3, dilation=1, stride=1, bias=False):
+        super(Conv, self).__init__(
+            nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, bias=bias,
+                      dilation=dilation, stride=stride, padding=((stride - 1) + dilation * (kernel_size - 1)) // 2)
+        )
+
+
+class EfficientCrossFusion(nn.Module):
+    def __init__(self,
+                 in_channels=128,
+                 decode_channels=64,
+                 num_heads=1,
+                 key_channels_ratio=4,
+                 use_gate=False):
         super().__init__()
-        # Keep upsampling and concatenation; align channels for GL-VSS.
-        self.conv = ConvBNReLU(skip_channels + decode_channels,
-                               decode_channels, kernel_size=1)
+
+        if num_heads <= 0 or key_channels_ratio <= 0:
+            raise ValueError(
+                "num_heads and key_channels_ratio must be positive"
+            )
+
+        if decode_channels % key_channels_ratio != 0:
+            raise ValueError(
+                "decode_channels must be divisible by key_channels_ratio"
+            )
+
+        # Q、K的通道压缩比例，参考MSGCNet
+        key_channels = decode_channels // key_channels_ratio
+
+        if key_channels % num_heads != 0 or \
+                decode_channels % num_heads != 0:
+            raise ValueError(
+                "Q/K and V channels must be divisible by num_heads"
+            )
+
+        self.num_heads = num_heads
+        self.use_gate = use_gate
+
+        # ==========================================
+        # 1. 特征通道对齐与归一化
+        # 保留原来的DGCA设计
+        # ==========================================
+
+        self.pre_conv = Conv(
+            in_channels, decode_channels, kernel_size=1
+        )
+
+        self.norm_d = nn.BatchNorm2d(decode_channels)
+        self.norm_e = nn.BatchNorm2d(decode_channels)
+
+        # ==========================================
+        # 2. Q、K、V投影
+        # 参考MSGCNet EfficientCrossAttention
+        # Q、K进行通道压缩，V保持原通道数
+        # ==========================================
+
+        # Decoder生成Query
+        self.q = nn.Conv2d(
+            decode_channels, key_channels,
+            kernel_size=1, bias=False
+        )
+
+        # Encoder生成Key
+        self.k = nn.Conv2d(
+            decode_channels, key_channels,
+            kernel_size=1, bias=False
+        )
+
+        # Encoder生成Value
+        self.v = nn.Conv2d(
+            decode_channels, decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        # ==========================================
+        # 3. Gated Attention
+        # 仅实验2使用
+        # ==========================================
+
+        if use_gate:
+            self.gate_conv = nn.Conv2d(
+                decode_channels, num_heads,
+                kernel_size=1, bias=True
+            )
+
+            nn.init.zeros_(self.gate_conv.weight)
+            nn.init.zeros_(self.gate_conv.bias)
+
+        # ==========================================
+        # 4. 输出投影与后处理
+        # ==========================================
+
+        self.proj = nn.Conv2d(
+            decode_channels, decode_channels,
+            kernel_size=1, bias=False
+        )
+
+        self.post_conv = ConvBNReLU(
+            decode_channels, decode_channels,
+            kernel_size=3
+        )
 
     def forward(self, x, res):
-        x = F.interpolate(x, size=res.shape[-2:], mode='bilinear',
-                          align_corners=False)
-        x = torch.cat([res, x], dim=1)
-        return self.conv(x)
+
+        B, _, H, W = res.shape
+
+        # ==========================================
+        # Step 1. 特征对齐
+        # ==========================================
+
+        # Decoder空间尺寸与Encoder对齐
+        D = F.interpolate(
+            x,
+            size=(H, W),
+            mode='bilinear',
+            align_corners=False
+        )
+
+        # Encoder通道对齐
+        E = self.pre_conv(res)
+
+        # 分别进行BatchNorm
+        Dn = self.norm_d(D)
+        En = self.norm_e(E)
+
+        # ==========================================
+        # Step 2. 生成Q、K、V并拆分注意力头
+        # ==========================================
+
+        q = rearrange(
+            self.q(Dn),
+            'b (h d) y x -> b h d (y x)',
+            h=self.num_heads
+        )
+
+        k = rearrange(
+            self.k(En),
+            'b (h d) y x -> b h d (y x)',
+            h=self.num_heads
+        )
+
+        v = rearrange(
+            self.v(En),
+            'b (h d) y x -> b h d (y x)',
+            h=self.num_heads
+        )
+
+        # ==========================================
+        # Step 3. Efficient Cross Attention
+        # 参考MSGCNet官方源码
+        # ==========================================
+
+        # Q沿特征通道维度进行Softmax
+        q = F.softmax(q, dim=-2)
+
+        # K沿空间Token维度进行Softmax
+        k = F.softmax(k, dim=-1)
+
+        # 首先计算K与V之间的全局上下文
+        context = k @ v.transpose(-2, -1)
+
+        # 再利用Query检索全局上下文信息
+        out = context.transpose(-2, -1) @ q
+
+        # ==========================================
+        # Step 4. Gated Attention
+        # 仅当use_gate=True时执行
+        # ==========================================
+
+        if self.use_gate:
+
+            # Decoder生成逐位置、逐头门控分数
+            g = self.gate_conv(Dn)
+
+            # [B, heads, 1, H*W]
+            g = g.flatten(2).unsqueeze(2)
+
+            # Sigmoid门控
+            out = out * torch.sigmoid(g).to(out.dtype)
+
+        # ==========================================
+        # Step 5. 合并多头与特征恢复
+        # ==========================================
+
+        # 合并多头与特征恢复
+        out = out.reshape(B, -1, H, W)
+
+        # 输出投影
+        out = self.proj(out)
+
+        # 同时保留Decoder和Encoder的直接传递路径
+        out = self.post_conv(D + E + out)
+
+        return out
 
 class Decoder(nn.Module):
     def __init__(self, encoder_channels=(64, 128, 256, 512),
@@ -469,12 +653,21 @@ class Decoder(nn.Module):
         )
         self.b4 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
 
-        # Original UNet upsample + concatenate; project to c, then GL-VSS.
-        self.p3 = UpConcat(c3, c)
+        # ECA performs upsampling, alignment and cross-feature fusion before GL-VSS.
+        self.p3 = EfficientCrossFusion(
+            in_channels=c3, decode_channels=c,
+            num_heads=1, key_channels_ratio=4, use_gate=False,
+        )
         self.b3 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
-        self.p2 = UpConcat(c2, c)
+        self.p2 = EfficientCrossFusion(
+            in_channels=c2, decode_channels=c,
+            num_heads=1, key_channels_ratio=4, use_gate=False,
+        )
         self.b2 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
-        self.p1 = UpConcat(c1, c)
+        self.p1 = EfficientCrossFusion(
+            in_channels=c1, decode_channels=c,
+            num_heads=1, key_channels_ratio=4, use_gate=False,
+        )
         self.b1 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
 
         # Original main segmentation head. No auxiliary head.
@@ -504,7 +697,7 @@ class ResNet18UNet(nn.Module):
                  use_aux_loss=False):
         super().__init__()
         if use_aux_loss:
-            raise ValueError("This GL-VSS ablation does not support auxiliary supervision.")
+            raise ValueError("This GL-VSS + ECA ablation does not support auxiliary supervision.")
         if pretrained_path is not None and not os.path.isfile(pretrained_path):
             raise FileNotFoundError(pretrained_path)
         self.backbone = timm.create_model(
