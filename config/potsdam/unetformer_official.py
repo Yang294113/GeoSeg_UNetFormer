@@ -29,9 +29,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES#类别名称序列
 
-weights_name = "unetformer-r18-768crop-ms-e105-ammb-batch16"
+weights_name = "e45-ammb-noaux"
 weights_path = "model_weights/potsdam/{}".format(weights_name) #实验得到权重的存放路径
-test_weights_name = "unetformer-r18-768crop-ms-e105-ammb-batch16"
+test_weights_name = "e45-ammb-noaux"
 log_name = 'potsdam/{}'.format(weights_name) #实验日志存放路径
 monitor = 'val_F1' #保存最佳模型时观察的指标是val_F1
 monitor_mode = 'max' #F1越大越好
@@ -49,8 +49,8 @@ net = UNetFormer(num_classes=num_classes, pretrained=False,
                  x4_use_mamba=x4_use_mamba)
 
 # define the loss
-loss = UnetFormerLoss(ignore_index=ignore_index)
-use_aux_loss = True #启用辅助损失
+loss = UnetFormerLoss(ignore_index=ignore_index).main_loss
+use_aux_loss = False
 
 
 # define the dataloader
