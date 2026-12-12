@@ -1,9 +1,12 @@
+# ResNet18-UNet + GL-VSS: single-module ablation, no auxiliary head.
 import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import timm
-
+from timm.models.layers import DropPath
+from geoseg.models.umamba_v12.ssm import Mamba_Block
+import torch.utils.checkpoint as checkpoint
 
 class ConvBNReLU(nn.Sequential):
     def __init__(self, in_channels, out_channels, kernel_size=3):
@@ -14,20 +17,435 @@ class ConvBNReLU(nn.Sequential):
             nn.ReLU6(inplace=True),
         )
 
-
-class DoubleConv(nn.Sequential):
-    def __init__(self, in_channels, out_channels):
-        super().__init__(
-            ConvBNReLU(in_channels, out_channels),
-            ConvBNReLU(out_channels, out_channels),
+class SeparableConvBNReLU(nn.Sequential):
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, dilation=1,
+                 norm_layer=nn.BatchNorm2d):
+        super(SeparableConvBNReLU, self).__init__(
+            #groups=in_channels，深度可分离卷积
+            nn.Conv2d(in_channels, in_channels, kernel_size, stride=stride, dilation=dilation,
+                      padding=((stride - 1) + dilation * (kernel_size - 1)) // 2,
+                      groups=in_channels, bias=False),
+            norm_layer(out_channels),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+            nn.ReLU6()
         )
 
+class IdentityBlock(nn.Module):
+    def __init__(self, in_channel, kernel_size, filters, rate=1):
+        super(IdentityBlock, self).__init__()
+
+        F1, F2, F3 = filters
+
+        self.stage = nn.Sequential(
+            nn.Conv2d(in_channel, F1, 1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(F1),
+            nn.ReLU(True),
+
+            SeparableConvBNReLU(
+                F1,
+                F2,
+                kernel_size,
+                dilation=rate
+            ),
+
+            nn.Conv2d(F2, F3, 1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(F3),
+        )
+
+        self.relu_1 = nn.ReLU(True)
+
+    def forward(self, x):
+        shortcut = x
+
+        x = self.stage(x)
+        x = x + shortcut
+        x = self.relu_1(x)
+
+        return x
+
+class LocalFeature(nn.Module):
+    def __init__(self, dim_in, dim_out):
+        super(LocalFeature, self).__init__()
+
+        # Diagnostic-only cache. It is populated only when explicitly enabled
+        # during validation and never participates in backpropagation.
+        self._capture_weights = False
+        self._debug_scale_weights = None
+
+        # ---------------------------------
+        # 1. Basic local feature extraction
+        # ---------------------------------
+        self.branch1_1 = nn.Sequential(
+            nn.Conv2d(
+                dim_in,
+                dim_out,
+                kernel_size=1,
+                stride=1,
+                padding=0,
+                bias=True
+            ),
+            nn.BatchNorm2d(dim_out),
+            nn.SiLU()
+        )
+
+        self.branch1_2 = nn.Sequential(
+            SeparableConvBNReLU(
+                dim_in,
+                dim_out,
+                kernel_size=3
+            )
+        )
+
+        # ---------------------------------
+        # 2. Parallel multi-scale branches
+        # ---------------------------------
+        self.scale1 = IdentityBlock(
+            in_channel=dim_out,
+            kernel_size=3,
+            filters=[dim_out, dim_out, dim_out],
+            rate=1
+        )
+
+        self.scale2 = IdentityBlock(
+            in_channel=dim_out,
+            kernel_size=3,
+            filters=[dim_out, dim_out, dim_out],
+            rate=2
+        )
+
+        self.scale3 = IdentityBlock(
+            in_channel=dim_out,
+            kernel_size=3,
+            filters=[dim_out, dim_out, dim_out],
+            rate=3
+        )
+
+        # ---------------------------------
+        # 3. Spatial scale weight generator
+        # [B, 3C, H, W] -> [B, 3, H, W]
+        # ---------------------------------
+        self.scale_weight = nn.Conv2d(
+            3 * dim_out,
+            3,
+            kernel_size=1,
+            bias=True
+        )
+
+        # ---------------------------------
+        # 4. Projection after adaptive fusion
+        # ---------------------------------
+        self.proj = SeparableConvBNReLU(
+            dim_out,
+            dim_out,
+            kernel_size=3
+        )
+
+    def forward(self, x):
+
+        # Basic local feature
+        x_branch1_1 = self.branch1_1(x)
+        x_branch1_2 = self.branch1_2(x)
+
+        x_base = x_branch1_1 + x_branch1_2
+
+        # ---------------------------------
+        # Parallel multi-scale extraction
+        # ---------------------------------
+        l1 = self.scale1(x_base)   # dilation = 1
+        l2 = self.scale2(x_base)   # dilation = 2
+        l3 = self.scale3(x_base)   # dilation = 3
+
+        # ---------------------------------
+        # Generate spatial scale weights
+        # ---------------------------------
+        multi_scale = torch.cat(
+            [l1, l2, l3],
+            dim=1
+        )
+
+        # [B, 3, H, W]
+        weight = self.scale_weight(multi_scale)
+
+        # Softmax over scale dimension
+        weight = F.softmax(weight, dim=1)
+
+        if self._capture_weights:
+            self._debug_scale_weights = weight.detach()
+
+        # [B, 1, H, W]
+        w1 = weight[:, 0:1, :, :]
+        w2 = weight[:, 1:2, :, :]
+        w3 = weight[:, 2:3, :, :]
+
+        # ---------------------------------
+        # Adaptive scale fusion
+        # ---------------------------------
+        out = (
+            w1 * l1
+            + w2 * l2
+            + w3 * l3
+        )
+
+        out = self.proj(out)
+
+        # Overall local-branch residual
+        out = out + x_base
+
+        return out
+
+class FeatureEmbedding(nn.Module):
+    def __init__(self, in_channel, out_channel):
+        super(FeatureEmbedding, self).__init__()
+
+        # Diagnostic-only cache. See LocalFeature for details.
+        self._capture_weights = False
+        self._debug_fusion_weights = None
+        self._debug_feature_norms = None
+
+        # -------------------------------------------------
+        # 原版保留：
+        # Global + Local 的基础融合特征
+        # -------------------------------------------------
+        self.conv1 = SeparableConvBNReLU(
+            in_channel,
+            out_channel,
+            kernel_size=3
+        )
+
+        # -------------------------------------------------
+        # 新增：
+        # Global-Local relation gate
+        #
+        # 输入:
+        # [G, L, |G-L|, G*L]
+        # channel = 4C
+        #
+        # 4C -> C/4 -> 2
+        # 输出两个空间权重:
+        # Global weight / Local weight
+        # -------------------------------------------------
+        hidden_channel = max(in_channel // 4, 1)
+
+        self.gate = nn.Sequential(
+            nn.Conv2d(
+                4 * in_channel,
+                hidden_channel,
+                kernel_size=1,
+                bias=False
+            ),
+            nn.BatchNorm2d(hidden_channel),
+            nn.ReLU(inplace=True),
+
+            nn.Conv2d(
+                hidden_channel,
+                2,
+                kernel_size=1,
+                bias=True
+            )
+        )
+
+        # -------------------------------------------------
+        # 原版保留：
+        # 对自适应融合后的特征进一步提取
+        # -------------------------------------------------
+        self.conv2 = SeparableConvBNReLU(
+            out_channel,
+            out_channel,
+            kernel_size=3
+        )
+
+    def forward(self, x, y):
+        """
+        x: global feature
+        y: local feature
+
+        shape:
+        x, y -> [B, C, H, W]
+        """
+
+        # =================================================
+        # 2. 构造 Global-Local 关系信息
+        # ==========    =======================================
+        sum = x+y
+        # 差异信息：
+        # 表示 Global 与 Local 在当前位置、当前通道上的差异
+        diff = torch.abs(x - y)
+
+        # 共同响应：
+        # 两个分支同时出现较强响应时乘积也会较明显
+        common = x * y
+
+        # [B, 4C, H, W]
+        relation = torch.cat(
+            [x, y, diff, common],
+            dim=1
+        )
+
+        # =================================================
+        # 3. 生成 Global / Local 两张空间权重图
+        # =================================================
+
+        # [B, 2, H, W]
+        weight = self.gate(relation)
+
+        # 在 Global / Local 两个分支之间做 Softmax
+        #
+        # 对每一个空间位置:
+        # wg + wl = 1
+        weight = F.softmax(weight, dim=1)
+
+        if self._capture_weights:
+            self._debug_fusion_weights = weight.detach()
+
+        # [B, 1, H, W]
+        weight_global = weight[:, 0:1, :, :]
+        weight_local = weight[:, 1:2, :, :]
+
+        if self._capture_weights:
+            with torch.no_grad():
+                global_feature = x.detach()
+                local_feature = y.detach()
+                weighted_global = weight_global.detach() * global_feature
+                weighted_local = weight_local.detach() * local_feature
+                self._debug_feature_norms = {
+                    'G': torch.norm(global_feature, p=2, dim=1, keepdim=True),
+                    'L': torch.norm(local_feature, p=2, dim=1, keepdim=True),
+                    'WgG': torch.norm(weighted_global, p=2, dim=1, keepdim=True),
+                    'WlL': torch.norm(weighted_local, p=2, dim=1, keepdim=True),
+                }
+
+        # 先生成动态权重
+        # weight_global, weight_local
+
+        adaptive_fusion = (
+                weight_global * x
+                + weight_local * y
+        )
+
+        fusion = self.conv1(adaptive_fusion)
+        out = self.conv2(sum)
+
+        # FeatureEmbedding 内部残差
+        return out + fusion
+
+class MambaBlock(nn.Module):
+    def __init__(
+        self,
+        hidden_dim=0,
+        drop_path=0.,
+        d_state=16,
+    ):
+        super().__init__()
+
+        self.self_attention = Mamba_Block(
+            depth=1,
+            embed_dim=hidden_dim // 4,
+            out_dim=hidden_dim // 4,
+            bimamba_type='None',
+            ssm_cfg={"d_state": d_state}
+        )
+
+        self.drop_path = (
+            DropPath(drop_path)
+            if drop_path > 0.
+            else nn.Identity()
+        )
+
+    def forward(self, x):
+
+        x1, x2, x3, x4 = torch.chunk(x, 4, dim=1)
+
+        x1 = self.drop_path(self.self_attention(x1))
+        x2 = self.drop_path(self.self_attention(x2))
+        x3 = self.drop_path(self.self_attention(x3))
+        x4 = self.drop_path(self.self_attention(x4))
+
+        x = torch.cat(
+            [x1, x2, x3, x4],
+            dim=1
+        )
+
+        return x
+
+class GL_VSS(nn.Module):
+    def __init__(
+        self,
+        dim=64,
+        depth=1,
+        drop_path=0.,
+        d_state=16,
+        use_checkpoint=False
+    ):
+        super(GL_VSS, self).__init__()
+
+        self.dim = dim
+        self.use_checkpoint = use_checkpoint
+
+        self.blocks = nn.ModuleList([
+            MambaBlock(
+                hidden_dim=dim,
+                drop_path=drop_path,
+                d_state=d_state
+            )
+            for _ in range(depth)
+        ])
+
+        # Local branch
+        self.localfeature = LocalFeature(dim, dim)
+
+        # Global-Local Feature Embedding
+        self.featureembedding = FeatureEmbedding(dim, dim)
+
+    def set_weight_capture(self, enabled):
+        self.localfeature._capture_weights = bool(enabled)
+        self.featureembedding._capture_weights = bool(enabled)
+        if not enabled:
+            self.localfeature._debug_scale_weights = None
+            self.featureembedding._debug_fusion_weights = None
+            self.featureembedding._debug_feature_norms = None
+
+    def get_weight_cache(self):
+        return {
+            'fusion': self.featureembedding._debug_fusion_weights,
+            'scales': self.localfeature._debug_scale_weights,
+            'contributions': self.featureembedding._debug_feature_norms,
+        }
+
+    def forward(self, x):
+
+        # -------------------------
+        # Local branch
+        # -------------------------
+        local = self.localfeature(x)
+
+        # -------------------------
+        # Global branch
+        # -------------------------
+        globe = x
+
+        for blk in self.blocks:
+            if self.use_checkpoint:
+                globe = checkpoint.checkpoint(blk, globe)
+            else:
+                globe = blk(globe)
+
+        # -------------------------
+        # Global + Local fusion
+        # -------------------------
+        x = self.featureembedding(globe, local) + globe
+
+        # 注意：
+        # UMFormer 原版这里会 ×2 上采样
+        # 这里删除，因为 UNetFormer 的 WF / FRH 负责上采样
+
+        return x
 
 class UpConcat(nn.Module):
     def __init__(self, skip_channels, decode_channels=64):
         super().__init__()
-        self.conv = DoubleConv(skip_channels + decode_channels,
-                               decode_channels)
+        # Keep upsampling and concatenation; align channels for GL-VSS.
+        self.conv = ConvBNReLU(skip_channels + decode_channels,
+                               decode_channels, kernel_size=1)
 
     def forward(self, x, res):
         x = F.interpolate(x, size=res.shape[-2:], mode='bilinear',
@@ -35,62 +453,49 @@ class UpConcat(nn.Module):
         x = torch.cat([res, x], dim=1)
         return self.conv(x)
 
-
-class AuxHead(nn.Module):
-    def __init__(self, in_channels, num_classes):
-        super().__init__()
-        self.conv = ConvBNReLU(in_channels, in_channels)
-        self.drop = nn.Dropout(0.1)
-        self.conv_out = nn.Conv2d(in_channels, num_classes, 1, bias=False)
-
-    def forward(self, x, h, w):
-        x = self.conv_out(self.drop(self.conv(x)))
-        return F.interpolate(x, size=(h, w), mode='bilinear',
-                             align_corners=False)
-
-
 class Decoder(nn.Module):
     def __init__(self, encoder_channels=(64, 128, 256, 512),
-                 decode_channels=64, dropout=0.1, num_classes=6,
-                 use_aux_loss=False):
+                 decode_channels=64, dropout=0.1, num_classes=6):
         super().__init__()
         c1, c2, c3, c4 = encoder_channels
         c = decode_channels
-        self.use_aux_loss = use_aux_loss
+        if c <= 0 or c % 4 != 0:
+            raise ValueError("decode_channels must be positive and divisible by 4 for GL-VSS.")
+
+        # Keep original deepest-feature projection.
         self.pre_conv = nn.Sequential(
             nn.Conv2d(c4, c, 1, bias=False),
             nn.BatchNorm2d(c),
         )
-        self.b4 = DoubleConv(c, c)
+        self.b4 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
+
+        # Original UNet upsample + concatenate; project to c, then GL-VSS.
         self.p3 = UpConcat(c3, c)
+        self.b3 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
         self.p2 = UpConcat(c2, c)
+        self.b2 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
         self.p1 = UpConcat(c1, c)
+        self.b1 = GL_VSS(dim=c, depth=1, drop_path=0., d_state=16)
+
+        # Original main segmentation head. No auxiliary head.
         self.segmentation_head = nn.Sequential(
             ConvBNReLU(c, c),
             nn.Dropout2d(p=dropout, inplace=True),
             nn.Conv2d(c, num_classes, 1, bias=False),
         )
-        if use_aux_loss:
-            self.aux_head = AuxHead(c, num_classes)
 
     def forward(self, res1, res2, res3, res4, h, w):
         d4 = self.b4(self.pre_conv(res4))
         d3 = self.p3(d4, res3)
+        d3 = self.b3(d3)
         d2 = self.p2(d3, res2)
+        d2 = self.b2(d2)
         d1 = self.p1(d2, res1)
+        d1 = self.b1(d1)
         x = self.segmentation_head(d1)
         x = F.interpolate(x, size=(h, w), mode='bilinear',
                           align_corners=False)
-        if self.training and self.use_aux_loss:
-            # Match original UNetFormer auxiliary resize convention.
-            h4 = F.interpolate(d4, size=d2.shape[-2:], mode='bilinear',
-                               align_corners=True)
-            h3 = F.interpolate(d3, size=d2.shape[-2:], mode='bilinear',
-                               align_corners=True)
-            ah = self.aux_head(h4 + h3 + d2, h, w)
-            return x, ah
         return x
-
 
 class ResNet18UNet(nn.Module):
     def __init__(self, decode_channels=64, dropout=0.1,
@@ -98,6 +503,8 @@ class ResNet18UNet(nn.Module):
                  num_classes=6, pretrained_path=None,
                  use_aux_loss=False):
         super().__init__()
+        if use_aux_loss:
+            raise ValueError("This GL-VSS ablation does not support auxiliary supervision.")
         if pretrained_path is not None and not os.path.isfile(pretrained_path):
             raise FileNotFoundError(pretrained_path)
         self.backbone = timm.create_model(
@@ -133,10 +540,11 @@ class ResNet18UNet(nn.Module):
         elif not pretrained:
             print('[ResNet18UNet] Training from scratch.')
 
+        encoder_channels = self.backbone.feature_info.channels()
         self.decoder = Decoder(
-            encoder_channels=self.backbone.feature_info.channels(),
+            encoder_channels=encoder_channels,
             decode_channels=decode_channels, dropout=dropout,
-            num_classes=num_classes, use_aux_loss=use_aux_loss,
+            num_classes=num_classes,
         )
 
     def forward(self, x):
