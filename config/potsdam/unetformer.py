@@ -1,9 +1,15 @@
-# 1. 导入需要的类和函数
-# 2. 设置训练超参数
-# 3. 创建UNetFormer模型
-# 4. 创建损失函数
-# 5. 创建训练集、验证集和DataLoader
-# 6. 创建优化器和学习率调度器
+#GLVss_ECA实验配置代码
+# Official Potsdam split config (GeoSeg style):
+#   train = 23 tiles (the 22 paper training tiles + 2_10)
+#   7_10  = excluded, its annotations contain errors (paper Sec. 4.1.1)
+#   val   = test directory, i.e. the test set doubles as the validation set
+#   test  = 14 official test tiles
+#
+# Data must be prepared by tools/scripts/prepare_potsdam_official_split.py
+# and patch-split into data/potsdam_official/{train,test}/{images,masks}_1024.
+#
+# Import / hparam / model / loss sections are identical to
+# config/potsdam/unetformer.py; only the data roots and run name differ.
 
 from torch.utils.data import DataLoader
 from geoseg.losses import *
@@ -24,9 +30,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES#类别名称序列
 
-weights_name = "GLvss-ECA-e45" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
+weights_name = "U-GLvss-ECA-AMMB-e45" #实验名称，其中ms：可能表示multi-scale，多尺度训练或测试
 weights_path = "model_weights/potsdam/{}".format(weights_name) #实验得到权重的存放路径
-test_weights_name = "GLvss-ECA-e45" #使用这个名字实验的权重来测试
+test_weights_name = "U-GLvss-ECA-AMMB-e45" #使用这个名字实验的权重来测试
 log_name = 'potsdam/{}'.format(weights_name) #实验日志存放路径
 monitor = 'val_F1' #保存最佳模型时观察的指标是val_F1
 monitor_mode = 'max' #F1越大越好
@@ -44,23 +50,24 @@ gpus = 'auto'  # 默认或 GPU ID：[0] 或 GPU 数量：2，更多设置可以�
 resume_ckpt_path = None  # 是否继续使用检查点进行训练，默认值为无。断点续训：恢复整个训练现场，继续原来的epoch、优化器和学习率状态。
 
 #  define the network
-net = UNetFormer(num_classes=num_classes, pretrained=False, 
+net = UNetFormer(num_classes=num_classes, pretrained=False,
                  pretrained_path='pretrain_weights/resnet18_imagenet.pth')
 
 # define the loss
-# 恢复主损失和辅助损失
-loss = UnetFormerLoss(ignore_index=ignore_index)
+# 仅使用原有主损失：SoftCrossEntropyLoss + DiceLoss
+loss = UnetFormerLoss(ignore_index=ignore_index).main_loss
 
-# 启用辅助监督
-use_aux_loss = True
+# 关闭辅助监督
+use_aux_loss = False
 
 # define the dataloader
 
-train_dataset = PotsdamDataset(data_root='data/potsdam/train', mode='train',
+train_dataset = PotsdamDataset(data_root='data/potsdam_official/train', mode='train',
                                mosaic_ratio=0.25, transform=train_aug)
 #mosaic_ratio=0.25表示训练时有25%的概率执行Mosaic数据增强，train_aug是Albumentations的增强流水线
-val_dataset = PotsdamDataset(data_root='data/potsdam/val', transform=val_aug)
-test_dataset = PotsdamDataset(data_root='data/potsdam/test',
+#官方代码的做法：验证集直接指向测试集目录
+val_dataset = PotsdamDataset(data_root='data/potsdam_official/test', transform=val_aug)
+test_dataset = PotsdamDataset(data_root='data/potsdam_official/test',
                               transform=val_aug)
 
 train_loader = DataLoader(dataset=train_dataset,
@@ -88,4 +95,3 @@ base_optimizer = torch.optim.AdamW(net_params, lr=lr, weight_decay=weight_decay)
 optimizer = Lookahead(base_optimizer)
 #训练过程中动态改变学习率，不同于AdamW给每个参数调整步幅，这里是给整个模型调的学习率
 lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=15, T_mult=2)
-

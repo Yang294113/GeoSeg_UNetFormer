@@ -1,14 +1,12 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from einops import rearrange, repeat
-
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
-import timm
-import os
 import torch.utils.checkpoint as checkpoint
+import timm
 
-
+from einops import rearrange
+from timm.models.layers import DropPath
 from geoseg.models.umamba_v12.ssm import Mamba_Block
 
 class ConvBNReLU(nn.Sequential):
@@ -19,16 +17,6 @@ class ConvBNReLU(nn.Sequential):
             norm_layer(out_channels),
             nn.ReLU6()
         )
-
-
-class ConvBN(nn.Sequential):
-    def __init__(self, in_channels, out_channels, kernel_size=3, dilation=1, stride=1, norm_layer=nn.BatchNorm2d, bias=False):
-        super(ConvBN, self).__init__(
-            nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, bias=bias,
-                      dilation=dilation, stride=stride, padding=((stride - 1) + dilation * (kernel_size - 1)) // 2),
-            norm_layer(out_channels)
-        )
-
 
 class Conv(nn.Sequential):
     def __init__(self, in_channels, out_channels, kernel_size=3, dilation=1, stride=1, bias=False):
@@ -46,34 +34,44 @@ class SeparableConvBNReLU(nn.Sequential):
             nn.Conv2d(in_channels, in_channels, kernel_size, stride=stride, dilation=dilation,
                       padding=((stride - 1) + dilation * (kernel_size - 1)) // 2,
                       groups=in_channels, bias=False),
-            norm_layer(out_channels),
+            norm_layer(in_channels),
             nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
             nn.ReLU6()
         )
 
 
-class SeparableConvBN(nn.Sequential):
-    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, dilation=1,
-                 norm_layer=nn.BatchNorm2d):
-        super(SeparableConvBN, self).__init__(
-            nn.Conv2d(in_channels, in_channels, kernel_size, stride=stride, dilation=dilation,
-                      padding=((stride - 1) + dilation * (kernel_size - 1)) // 2,
-                      groups=in_channels, bias=False),
-            norm_layer(out_channels),
-            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+class LocalResidualBlock(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+
+        self.body = nn.Sequential(
+            # 3×3深度卷积：局部空间特征提取
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                groups=channels,
+                bias=False
+            ),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+
+            # 1×1逐点卷积：通道信息交互
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=1,
+                bias=False
+            ),
+            nn.BatchNorm2d(channels)
         )
 
+        self.act = nn.ReLU(inplace=True)
 
-class SeparableConv(nn.Sequential):
-    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, dilation=1):
-        super(SeparableConv, self).__init__(
-            #注意这里的卷积核如果是奇数，那么可以达到输入输出尺寸一致，如果是偶数，则需要对输入高宽尺寸+1才能达到一致
-            nn.Conv2d(in_channels, in_channels, kernel_size, stride=stride, dilation=dilation,
-                      padding=((stride - 1) + dilation * (kernel_size - 1)) // 2,
-                      groups=in_channels, bias=False),
-            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
-        )
-
+    def forward(self, x):
+        return self.act(x + self.body(x))
 
 class IdentityBlock(nn.Module):
     def __init__(self, in_channel, kernel_size, filters, rate=1):
@@ -308,7 +306,7 @@ class FeatureEmbedding(nn.Module):
         shape:
         x, y -> [B, C, H, W]
         """
-
+        direct_fusion = x + y
         # =================================================
         # 2. 构造 Global-Local 关系信息
         # ==========    =======================================
@@ -367,9 +365,8 @@ class FeatureEmbedding(nn.Module):
                 weight_global * x
                 + weight_local * y
         )
-        # 动态融合结果进入主要特征提取路径
         fusion = self.conv1(adaptive_fusion)
-        out = self.conv2(fusion)
+        out = self.conv2(direct_fusion)
 
         # 保留 FeatureEmbedding 内部残差
         return out + fusion
@@ -767,8 +764,7 @@ class EfficientCrossFusion(nn.Module):
                  in_channels=128,
                  decode_channels=64,
                  num_heads=1,
-                 key_channels_ratio=4,
-                 use_gate=False):
+                 key_channels_ratio=4):
         super().__init__()
 
         if num_heads <= 0 or key_channels_ratio <= 0:
@@ -791,7 +787,6 @@ class EfficientCrossFusion(nn.Module):
             )
 
         self.num_heads = num_heads
-        self.use_gate = use_gate
 
         # ==========================================
         # 1. 特征通道对齐与归一化
@@ -830,21 +825,7 @@ class EfficientCrossFusion(nn.Module):
         )
 
         # ==========================================
-        # 3. Gated Attention
-        # 仅实验2使用
-        # ==========================================
-
-        if use_gate:
-            self.gate_conv = nn.Conv2d(
-                decode_channels, num_heads,
-                kernel_size=1, bias=True
-            )
-
-            nn.init.zeros_(self.gate_conv.weight)
-            nn.init.zeros_(self.gate_conv.bias)
-
-        # ==========================================
-        # 4. 输出投影与后处理
+        # 4. 注意力输出投影
         # ==========================================
 
         self.proj = nn.Conv2d(
@@ -852,9 +833,20 @@ class EfficientCrossFusion(nn.Module):
             kernel_size=1, bias=False
         )
 
-        self.post_conv = ConvBNReLU(
-            decode_channels, decode_channels,
-            kernel_size=3
+        # ==========================================
+        # 5. 局部残差增强分支
+        # ==========================================
+
+        # 拼接后的跨层级特征融合与通道压缩
+        self.merge = ConvBNReLU(
+            2 * decode_channels,
+            decode_channels,
+            kernel_size=1
+        )
+
+        # 轻量化局部残差增强
+        self.resblock = LocalResidualBlock(
+            decode_channels
         )
 
     def forward(self, x, res):
@@ -920,63 +912,37 @@ class EfficientCrossFusion(nn.Module):
         out = context.transpose(-2, -1) @ q
 
         # ==========================================
-        # Step 4. Gated Attention
-        # 仅当use_gate=True时执行
+        # Step 5. 全局注意力分支输出
         # ==========================================
 
-        if self.use_gate:
-
-            # Decoder生成逐位置、逐头门控分数
-            g = self.gate_conv(Dn)
-
-            # [B, heads, 1, H*W]
-            g = g.flatten(2).unsqueeze(2)
-
-            # Sigmoid门控
-            out = out * torch.sigmoid(g).to(out.dtype)
-
-        # ==========================================
-        # Step 5. 合并多头与特征恢复
-        # ==========================================
-
-        # 合并多头与特征恢复
         out = out.reshape(B, -1, H, W)
 
-        # 输出投影
         out = self.proj(out)
 
-        # 同时保留Decoder和Encoder的直接传递路径
-        out = self.post_conv(D + E + out)
+        # ==========================================
+        # Step 6. 局部残差增强分支
+        # ==========================================
 
-        return out
+        # 编码器与解码器特征拼接
+        local = torch.cat([D, E], dim=1)
 
+        # 跨层级特征融合与通道压缩
+        local = self.merge(local)
 
-class AuxHead(nn.Module):
+        # 局部空间特征增强
+        local = self.resblock(local)
 
-    def __init__(self, in_channels=64, num_classes=8):
-        super().__init__()
-        self.conv = ConvBNReLU(in_channels, in_channels)
-        self.drop = nn.Dropout(0.1)
-        self.conv_out = Conv(in_channels, num_classes, kernel_size=1)
+        # ==========================================
+        # Step 7. 全局与局部特征融合
+        # ==========================================
 
-    def forward(self, x, h, w):
-        #先对融合后的辅助特征进行一次特征加工
-        feat = self.conv(x)
-        #防止过拟合
-        feat = self.drop(feat)
-        #最后分类
-        feat = self.conv_out(feat)
-        #分类好的图进行上采样，恢复成原图尺寸
-        feat = F.interpolate(feat, size=(h, w), mode='bilinear', align_corners=False)
-        return feat
-
+        return local + out
 
 class Decoder(nn.Module):
     def __init__(self,
                  encoder_channels=(64, 128, 256, 512),#encoder每一层输出特征图的通道数
                  decode_channels=64,#decoder每层保持64通道数
                  dropout=0.1,
-                 window_size=8,
                  num_classes=6):
         super(Decoder, self).__init__()
 
@@ -997,12 +963,6 @@ class Decoder(nn.Module):
             num_heads=1,
             key_channels_ratio=4
         )
-        # #训练时，初始化这些变量用于辅助头
-        # if self.training:
-        #     #分别用于4倍上采样和2倍上采样
-        #     self.up4 = nn.UpsamplingBilinear2d(scale_factor=4)
-        #     self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
-        #     self.aux_head = AuxHead(decode_channels, num_classes)
 
         self.p1 = EfficientCrossFusion(
             encoder_channels[-4],
@@ -1070,7 +1030,6 @@ class UNetFormer(nn.Module):
                  dropout=0.1,
                  backbone_name='swsl_resnet18',#指定使用骨干网络的名字
                  pretrained=True,
-                 window_size=8,
                  num_classes=6,
                  pretrained_path=None#这里是为了本地加载resnet18的预训练权重自己加的
                  ):
@@ -1119,7 +1078,6 @@ class UNetFormer(nn.Module):
             encoder_channels,
             decode_channels,
             dropout,
-            window_size,
             num_classes
         )
 
