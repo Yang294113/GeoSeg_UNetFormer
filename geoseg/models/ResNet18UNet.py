@@ -448,6 +448,38 @@ class Conv(nn.Sequential):
                       dilation=dilation, stride=stride, padding=((stride - 1) + dilation * (kernel_size - 1)) // 2)
         )
 
+class LocalResidualBlock(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+
+        self.body = nn.Sequential(
+            # 3×3深度卷积：局部空间特征提取
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                groups=channels,
+                bias=False
+            ),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+
+            # 1×1逐点卷积：通道信息交互
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=1,
+                bias=False
+            ),
+            nn.BatchNorm2d(channels)
+        )
+
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        return self.act(x + self.body(x))
 
 class EfficientCrossFusion(nn.Module):
     def __init__(self,
@@ -531,7 +563,7 @@ class EfficientCrossFusion(nn.Module):
             nn.init.zeros_(self.gate_conv.bias)
 
         # ==========================================
-        # 4. 输出投影与后处理
+        # 4. 注意力输出投影
         # ==========================================
 
         self.proj = nn.Conv2d(
@@ -539,9 +571,20 @@ class EfficientCrossFusion(nn.Module):
             kernel_size=1, bias=False
         )
 
-        self.post_conv = ConvBNReLU(
-            decode_channels, decode_channels,
-            kernel_size=3
+        # ==========================================
+        # 5. 局部残差增强分支
+        # ==========================================
+
+        # 拼接后的跨层级特征融合与通道压缩
+        self.merge = ConvBNReLU(
+            2 * decode_channels,
+            decode_channels,
+            kernel_size=1
+        )
+
+        # 轻量化局部残差增强
+        self.resblock = LocalResidualBlock(
+            decode_channels
         )
 
     def forward(self, x, res):
@@ -623,19 +666,31 @@ class EfficientCrossFusion(nn.Module):
             out = out * torch.sigmoid(g).to(out.dtype)
 
         # ==========================================
-        # Step 5. 合并多头与特征恢复
+        # Step 5. 全局注意力分支输出
         # ==========================================
 
-        # 合并多头与特征恢复
         out = out.reshape(B, -1, H, W)
 
-        # 输出投影
         out = self.proj(out)
 
-        # 同时保留Decoder和Encoder的直接传递路径
-        out = self.post_conv(D + E + out)
+        # ==========================================
+        # Step 6. 局部残差增强分支
+        # ==========================================
 
-        return out
+        # 编码器与解码器特征拼接
+        local = torch.cat([D, E], dim=1)
+
+        # 跨层级特征融合与通道压缩
+        local = self.merge(local)
+
+        # 局部空间特征增强
+        local = self.resblock(local)
+
+        # ==========================================
+        # Step 7. 全局与局部特征融合
+        # ==========================================
+
+        return local + out
 
 class Decoder(nn.Module):
     def __init__(self, encoder_channels=(64, 128, 256, 512),
