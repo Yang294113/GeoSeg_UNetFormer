@@ -41,6 +41,7 @@ def get_args():
 class Supervision_Train(pl.LightningModule):
     def __init__(self, config):#接受config，创建这个类时，会把配置对象传进来
         super().__init__()
+        self.dataset_name = config.get("dataset_name", config.log_name)
         self.config = config#保存配置对象
         self.net = config.net#获取网络，就是在config中已经实例化的UNetformer对象
 
@@ -82,21 +83,21 @@ class Supervision_Train(pl.LightningModule):
     # 清空指标状态
     # 将指标交给Lightning日志系统
     def on_train_epoch_end(self):
-        if 'vaihingen' in self.config.log_name:
+        if 'vaihingen' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_train.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_train.F1()[:-1])
-        elif 'potsdam' in self.config.log_name:#配置文件里有的配置
+        elif 'potsdam' in self.dataset_name:#配置文件里有的配置
             #计算除最后一项类别外的所有类别的平均IOU和F1，nanmean表示忽略NaN后求平均
             #先计算每个类别的lOU，在对前五个类别求平均，下面的metrics_train.F1同理，[:-1]意思就是取 除最后一项外所有元素
             mIoU = np.nanmean(self.metrics_train.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_train.F1()[:-1])
-        elif 'whubuilding' in self.config.log_name:
+        elif 'whubuilding' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_train.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_train.F1()[:-1])
-        elif 'massbuilding' in self.config.log_name:
+        elif 'massbuilding' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_train.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_train.F1()[:-1])
-        elif 'cropland' in self.config.log_name:
+        elif 'cropland' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_train.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_train.F1()[:-1])
         else:
@@ -135,19 +136,19 @@ class Supervision_Train(pl.LightningModule):
         return {"loss_val": loss_val}
     #验证epoch结束，和训练epoch结束逻辑基本一致
     def on_validation_epoch_end(self):
-        if 'vaihingen' in self.config.log_name:
+        if 'vaihingen' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_val.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_val.F1()[:-1])
-        elif 'potsdam' in self.config.log_name:
+        elif 'potsdam' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_val.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_val.F1()[:-1])
-        elif 'whubuilding' in self.config.log_name:
+        elif 'whubuilding' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_val.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_val.F1()[:-1])
-        elif 'massbuilding' in self.config.log_name:
+        elif 'massbuilding' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_val.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_val.F1()[:-1])
-        elif 'cropland' in self.config.log_name:
+        elif 'cropland' in self.dataset_name:
             mIoU = np.nanmean(self.metrics_val.Intersection_over_Union()[:-1])
             F1 = np.nanmean(self.metrics_val.F1()[:-1])
         else:
@@ -173,6 +174,11 @@ class Supervision_Train(pl.LightningModule):
     def configure_optimizers(self):
         optimizer = self.config.optimizer
         lr_scheduler = self.config.lr_scheduler
+        if self.config.get("scheduler_interval") == "step":
+            if self._trainer is not None:
+                lr_scheduler.total_iters = self.trainer.estimated_stepping_batches
+            return {"optimizer": optimizer,
+                    "lr_scheduler": {"scheduler": lr_scheduler, "interval": "step"}}
 
         return [optimizer], [lr_scheduler]#使用列表是因为Lightning支持使用多个优化器和多个学习率调度器
 

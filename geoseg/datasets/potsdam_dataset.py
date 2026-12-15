@@ -37,9 +37,9 @@ def get_training_transform():
     return albu.Compose(train_transform)#按照顺序执行列表中的所有增强，当前只有Normalize
 
 #训练增强函数，执行缩放和裁剪，归一化，将PIL数据类型转化为NumPy数组
-def train_aug(img, mask):
+def train_aug(img, mask, crop_size=768):
     crop_aug = Compose([RandomScale(scale_list=[0.75, 1.0, 1.25, 1.5], mode='value'),#随机尺度缩放
-                        SmartCropV1(crop_size=768, max_ratio=0.75, ignore_index=len(CLASSES), nopad=False)])#把随机缩放后的图片裁剪成768*768
+                        SmartCropV1(crop_size=crop_size, max_ratio=0.75, ignore_index=len(CLASSES), nopad=False)])#把随机缩放后的图片裁剪成768*768
     img, mask = crop_aug(img, mask)#执行缩放和裁剪（裁剪也是一种训练数据增强手段，增加样本多样性，同时降低训练显存消耗）
     img, mask = np.array(img), np.array(mask)#PIL转Numpy
     aug = get_training_transform()(image=img.copy(), mask=mask.copy())#执行albumentations归一化

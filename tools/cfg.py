@@ -1,7 +1,7 @@
 import pydoc
 import sys
-from importlib import import_module
 from pathlib import Path
+from runpy import run_path
 from typing import Union
 
 from addict import Dict
@@ -56,9 +56,13 @@ def py2dict(file_path: Union[str, Path]) -> dict:
 
     sys.path.insert(0, config_dir)
 
-    mod = import_module(module_name)
-    sys.path.pop(0)
-    cfg_dict = {name: value for name, value in mod.__dict__.items() if not name.startswith("__")}
+    try:
+        # Different datasets can have the same config filename. Avoid sys.modules
+        # reusing the first dataset's model, loaders and optimizer on later loads.
+        namespace = run_path(str(file_path))
+    finally:
+        sys.path.pop(0)
+    cfg_dict = {name: value for name, value in namespace.items() if not name.startswith("__")}
 
     return cfg_dict
 

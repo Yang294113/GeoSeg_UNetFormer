@@ -1,6 +1,5 @@
 from typing import Any, Callable, Dict, List, Optional, Union
 import collections
-from collections import defaultdict
 import copy
 import os
 import re
@@ -105,12 +104,12 @@ class Lookahead(Optimizer):
 
     def __init__(self, optimizer: Optimizer, k: int = 5, alpha: float = 0.5):
         """@TODO: Docs. Contribution is welcome."""
+        # Initialize PyTorch's optimizer hooks before sharing AdamW's groups.
+        super().__init__(optimizer.param_groups, optimizer.defaults)
         self.optimizer = optimizer
         self.k = k
         self.alpha = alpha
         self.param_groups = self.optimizer.param_groups
-        self.defaults = self.optimizer.defaults
-        self.state = defaultdict(dict)
         self.fast_state = self.optimizer.state
         for group in self.param_groups:
             group["counter"] = 0
@@ -181,6 +180,8 @@ class Lookahead(Optimizer):
 
     def add_param_group(self, param_group):
         """@TODO: Docs. Contribution is welcome."""
+        if not hasattr(self, "optimizer"):  # Called by Optimizer.__init__.
+            return super().add_param_group(param_group)
         param_group["counter"] = 0
         self.optimizer.add_param_group(param_group)
 

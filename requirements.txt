@@ -1,6 +1,9 @@
 timm==0.9.16
 lightning==2.0.0
 pytorch-lightning==2.3.0
+# Lightning Fabric imports pkg_resources.
+setuptools<81
+# RS3Mamba on CUDA also uses the server's matching mamba-ssm build (see COMPARISONS.md).
 albumentations
 ttach
 numpy
