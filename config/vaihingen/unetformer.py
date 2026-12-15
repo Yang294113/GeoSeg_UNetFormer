@@ -8,8 +8,8 @@ from tools.utils import process_model_params
 # training hparam
 max_epoch = 45
 ignore_index = len(CLASSES)
-train_batch_size = 8
-val_batch_size = 8
+train_batch_size = 4
+val_batch_size = 4
 lr = 6e-4
 weight_decay = 0.01
 backbone_lr = 6e-5
@@ -17,9 +17,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES
 
-weights_name = "MGNET-r18-768crop-e45-vai-seed42"
+weights_name = "MGNET-b4-1024crop-e45-vai-seed3407"
 weights_path = "model_weights/vaihingen/{}".format(weights_name)
-test_weights_name = "MGNET-r18-768crop-e45-vai-seed42"
+test_weights_name = "last"
 log_name = 'vaihingen/{}'.format(weights_name)
 monitor = 'val_F1'
 monitor_mode = 'max'

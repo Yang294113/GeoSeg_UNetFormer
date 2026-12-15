@@ -231,7 +231,7 @@ class Supervision_Train(pl.LightningModule):
 # training，训练启动入口
 def main():
     args = get_args()#获取命令行参数
-    seed_everything(42)#加载种子这行应当在加载配置文件之前，可以试一下调换位置（已调换）
+    seed_everything(3407)#加载种子这行应当在加载配置文件之前，可以试一下调换位置（已调换）
     config = py2cfg(args.config_path)#加载配置文件
     #Checkpoint不仅保存模型参数，还包含优化器状态，学习率调度状态，当前epoch等等
     #ModelCheckpoint是 PyTorch Lightning 提供的一个自动保存模型工具。
