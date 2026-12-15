@@ -17,9 +17,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES
 
-weights_name = "MGNET-r18-512crop-e45-vai"
+weights_name = "MGNET-r18-768crop-e45-vai-seed42"
 weights_path = "model_weights/vaihingen/{}".format(weights_name)
-test_weights_name = "MGNET-r18-512crop-e45-vai"
+test_weights_name = "MGNET-r18-768crop-e45-vai-seed42"
 log_name = 'vaihingen/{}'.format(weights_name)
 monitor = 'val_F1'
 monitor_mode = 'max'
