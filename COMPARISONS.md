@@ -1,6 +1,6 @@
 # Potsdam 与 Vaihingen 对比实验
 
-在 GeoSeg-main 根目录执行。沿用 pyramidmamba-r18 分支已经切好的数据，切换 `-c` 即可。六个配置共享 [comparison.py](config/comparison.py)，日志和 checkpoint 按数据集、模型、主干和裁剪大小隔离。
+在 GeoSeg-main 根目录执行。沿用 pyramidmamba-r18 分支已经切好的数据，切换 `-c` 即可。每个模型在 config/potsdam 和 config/vaihingen 下各有一份独立配置，日志和 checkpoint 按数据集、模型、主干和裁剪大小隔离。
 
 | 模型 | 编码器 | 实现与原版的关系 |
 | --- | --- | --- |
@@ -20,7 +20,7 @@
 | EaNet | 0.01 | SGD，动量 0.9 | 0.0005 | CE + 0.5 × 边缘 Dice 损失 | 每步 Poly，幂 0.9 | 10 | 45 轮 |
 | RS3Mamba | 0.01 | SGD，动量 0.9 | 0.0005 | CE | 第 25、35、45 轮起各乘 0.1 | 10 | 45 轮 |
 
-三者均使用全网单一学习率。新实验名以 `v2-768crop-e45` 结尾，避免与旧版同名权重混用。
+三者默认使用全网单一学习率。可在对应文件中单独调整 backbone_lr 和 backbone_weight_decay。RS3Mamba 的主干分组包括 ResNet 和 VMamba。新实验名以 `v2-768crop-e45` 结尾，避免与旧版同名权重混用。
 
 - CMTFNet 论文第 6 页给出 AdamW、初始学习率、权重衰减、交叉熵、Poly 和批量。[作者仓库](https://github.com/DrWuHonglin/CMTFNet) 未提供训练脚本。论文写最大训练次数 200，未明确 Poly 更新频率或单独的主干学习率。本次统一为 45 轮，每轮更新，主干同学习率。
 - EaNet 采用论文第 3.3、4.1、4.3 节的遥感设置。配套的 `EaNet-master/configs/configurations.py` 是 19 类 Cityscapes 配置，其中的 1e-4、预热和 OHEM 未用于本实验。边缘项沿用 `EaNet-master/loss.py` 的 3×3 拉普拉斯、逐图 Dice 求和和加一平滑，按论文设 α=1、边缘系数 0.5。屏蔽标签 6 以及受其影响的边缘邻域。Poly 按 Lightning 估算的 45 轮总优化步数衰减，取消固定的 40000 步上限。

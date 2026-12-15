@@ -419,7 +419,8 @@ class RS3Mamba(nn.Module):
                  decode_channels=64,
                  dropout=0.1,
                  window_size=8,
-                 num_classes=6
+                 num_classes=6,
+                 use_checkpoint=True
                  ):
         super().__init__()
 
@@ -428,7 +429,7 @@ class RS3Mamba(nn.Module):
               nn.Conv2d(3, 48, kernel_size=7, stride=2, padding=3),
               nn.InstanceNorm2d(48, eps=1e-5, affine=True),
         )
-        self.vssm_encoder = VSSMEncoder(patch_size=2, in_chans=48, use_checkpoint=True)
+        self.vssm_encoder = VSSMEncoder(patch_size=2, in_chans=48, use_checkpoint=use_checkpoint)
         _load_vmamba(self.vssm_encoder)
         encoder_channels = self.backbone.feature_info.channels()
         ssm_dims=[96, 192, 384, 768]
