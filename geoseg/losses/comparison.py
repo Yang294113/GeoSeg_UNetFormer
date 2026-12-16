@@ -51,3 +51,18 @@ class EaNetLoss(nn.Module):
         numerator = 2 * (pred * truth).sum(dims) + 1
         denominator = (pred.square() + truth.square()).sum(dims) + 1
         return semantic + self.beta * (1 - numerator / denominator).sum()
+
+
+class PSPNetLoss(nn.Module):
+    """PSPNet deep supervision during training and main CE during evaluation."""
+
+    def __init__(self, ignore_index, aux_weight=0.4):
+        super().__init__()
+        self.ce = SegmentationCE(ignore_index)
+        self.aux_weight = aux_weight
+
+    def forward(self, logits, target):
+        if isinstance(logits, tuple):
+            main, aux = logits
+            return self.ce(main, target) + self.aux_weight * self.ce(aux, target)
+        return self.ce(logits, target)

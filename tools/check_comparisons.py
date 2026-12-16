@@ -26,7 +26,8 @@ def check(dataset, model, device):
     criterion = cfg.loss.to(device)
     images, masks = _batch(cfg.train_dataset, 2, device)
     logits = net(images)
-    assert logits.shape == (2, cfg.num_classes, 64, 64)
+    outputs = logits if cfg.use_aux_loss else (logits,)
+    assert all(t.shape == (2, cfg.num_classes, 64, 64) for t in outputs)
     loss = criterion(logits, masks)
     assert torch.isfinite(loss), cfg.log_name
     loss.backward()
@@ -47,8 +48,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dataset", choices=["potsdam", "vaihingen"])
+    models = ("cmtfnet", "eanet", "rs3mamba", "deeplabv3plus", "pspnet")
+    parser.add_argument("--models", nargs="+", choices=models, default=models)
     args = parser.parse_args()
     for dataset in ([args.dataset] if args.dataset else ["potsdam", "vaihingen"]):
-        for model in ("cmtfnet", "eanet", "rs3mamba"):
+        for model in args.models:
             check(dataset, model, args.device)
             gc.collect()
