@@ -1,15 +1,15 @@
 from torch.utils.data import DataLoader
 from geoseg.losses import *
 from geoseg.datasets.vaihingen_dataset import *
-from geoseg.models.UNetFormer import UNetFormer
+from geoseg.models.ResNet18UNet import ResNet18UNet
 from tools.utils import Lookahead
 from tools.utils import process_model_params
 
 # training hparam
-max_epoch = 105
+max_epoch = 45
 ignore_index = len(CLASSES)
-train_batch_size = 8
-val_batch_size = 8
+train_batch_size = 4
+val_batch_size = 4
 lr = 6e-4
 weight_decay = 0.01
 backbone_lr = 6e-5
@@ -17,9 +17,9 @@ backbone_weight_decay = 0.01
 num_classes = len(CLASSES)
 classes = CLASSES
 
-weights_name = "unetformer-r18-512-crop-ms-e105"
+weights_name = "Unet-Glvss-ECA-1024crop-b4-e45"
 weights_path = "model_weights/vaihingen/{}".format(weights_name)
-test_weights_name = "unetformer-r18-512-crop-ms-e105"
+test_weights_name = "Unet-Glvss-ECA-1024crop-b4-e45"
 log_name = 'vaihingen/{}'.format(weights_name)
 monitor = 'val_F1'
 monitor_mode = 'max'
@@ -31,11 +31,21 @@ gpus = 'auto'  # default or gpu ids:[0] or gpu nums: 2, more setting can refer t
 resume_ckpt_path = None  # whether continue training with the checkpoint, default None
 
 #  define the network
-net = UNetFormer(num_classes=num_classes)
+use_aux_loss = False
+
+net = ResNet18UNet(
+    decode_channels=64,
+    dropout=0.1,
+    backbone_name='swsl_resnet18',
+    num_classes=num_classes,
+    pretrained=False,
+    pretrained_path='pretrain_weights/resnet18_imagenet.pth',
+    use_aux_loss=use_aux_loss
+)
 
 # define the loss
-loss = UnetFormerLoss(ignore_index=ignore_index)
-use_aux_loss = True
+# 仅使用原有主损失：SoftCrossEntropyLoss + DiceLoss
+loss = UnetFormerLoss(ignore_index=ignore_index).main_loss
 
 # define the dataloader
 
